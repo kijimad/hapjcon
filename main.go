@@ -305,7 +305,7 @@ func (jc *JoyCon) rumbleWorker(done <-chan struct{}) {
 				}
 			}
 			// シーケンス間インターバル: BTリンクに余裕を持たせる
-			time.Sleep(15 * time.Millisecond)
+			time.Sleep(40 * time.Millisecond)
 		}
 	}
 }
@@ -344,7 +344,7 @@ func (jc *JoyCon) ClickUp() {
 
 func (jc *JoyCon) StickClick() {
 	jc.enqueueRumble([]rumbleCmd{
-		{[4]byte{0x80, 0x90, 0xC0, 0x66}, 25 * time.Millisecond},
+		{[4]byte{0x80, 0x90, 0xC0, 0x66}, 20 * time.Millisecond},
 		{rumbleNeutral, 0},
 	})
 }
