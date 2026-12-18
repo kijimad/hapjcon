@@ -20,6 +20,7 @@ TARGETS = [
     ("report_late", "入力レポート遅延率 (30ms超、欠落なし)", "%", 5, "<="),
     ("silent_sec", "レポート途絶秒数 (stats reports=0)", "s", 0, "<="),
     ("write_peak", "1秒あたり書き込み数の最大 (1台)", "/s", 40, "<="),
+    ("stick_stuck", "スティックが倒した判定のまま 3秒超", "回", 0, "<="),
 ]
 
 LINE = re.compile(r"^(\d\d:\d\d:\d\d\.\d+) (.*)$")
@@ -56,6 +57,7 @@ def analyze(events):
     lat, clicks, plays, lost = [], [], 0, 0
     stats = collections.Counter()
     disconnects, t0, t1 = 0, None, None
+    engaged_at, stuck = {}, 0
     for t, rest in events:
         t0 = t0 or t
         t1 = t
@@ -77,6 +79,13 @@ def analyze(events):
         if not m:
             continue
         jc, ev = m.groups()
+        se = re.match(r"stick (?:engaged=(\w+)|recenter)", ev)
+        if se:
+            if se.group(1) == "true":
+                engaged_at[jc] = t
+            elif jc in engaged_at:
+                stuck += ms(engaged_at.pop(jc), t) > 3000
+            continue
         w = re.match(r"write (\w+)", ev)
         if w:
             kind = w.group(1)
@@ -116,6 +125,7 @@ def analyze(events):
         "report_late": 100 * stats["late"] / stats["reports"] if has and stats["reports"] else None,
         "silent_sec": stats["silent"] if has else None,
         "write_peak": max(per_sec) if per_sec else None,
+        "stick_stuck": stuck,
     }, {"span_min": ms(t0, t1) / 60000 if t0 else 0, "plays": plays, "clicks": len(clicks)}
 
 

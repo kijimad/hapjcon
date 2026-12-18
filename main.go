@@ -41,6 +41,21 @@ const (
 	// 判定が切り替わった後、この入力フレーム数は次の切り替えを保留する。
 	// 境界付近のノイズで倒し/戻しが連打されるのを防ぐ (0x30モードは約15ms/フレーム)。
 	stickCooldownFrames = 5
+
+	// 中心の取り直し。スティックは離しても起動時の中心にぴったりは戻らず、戻し閾値より外で
+	// 止まると「倒したまま」扱いになり、次に倒しても鳴らなくなる (実測で数十秒続いた)。
+	// そこで「止まっている」かつ「中心付近」なら、その位置を新しい中心とみなす。
+	stickRestFrames = 15 // この入力フレーム数 (約225ms) 動かなければ止まっているとみなす
+	// 静止の起点からこれ以内なら「動いていない」 (約12カウント、ノイズ込み)。
+	// 1フレームごとの差で見ると、ゆっくり倒す動きも「静止」に見えてしまうので起点からの距離で見る。
+	stickStillEps = 0.006
+	stickRestMax  = 0.12 // 中心から最大これまでの静止位置を「戻った」とみなせる
+	// 倒した後の最大距離が静止位置のこの倍以上なら、バネで戻ってきたとみなす。
+	// 少しだけ倒して保持している場合 (最大距離 ≒ 静止位置) を「戻した」と誤判定しないため。
+	stickSpringRatio = 2.0
+	// 小さく倒して離した場合は最大距離が小さく上の比で判定できない。
+	// 中心付近でこれだけ (約2秒) 止まっていれば、比に関係なく「戻した」とみなす。
+	stickLongRestFrames = 130
 )
 
 type JoyCon struct {
@@ -52,6 +67,9 @@ type JoyCon struct {
 	stickCooldown int // 残りの保留フレーム数
 	stickCenterL  [2]float64
 	stickCenterR  [2]float64
+	stickAnchor   [4]float64 // 静止判定の起点 (左右スティック位置)
+	stickStill    int        // 動いていないフレーム数
+	stickPeak     float64    // 倒してからの最大距離
 	calibrated    bool
 	rumbleMu      sync.Mutex // 他のコントローラの入力からも再生予約されるので保護する
 	rumbleSeq     [][4]byte  // 再生中のシーケンス。1入力レポートごとに1つずつ送る
@@ -425,12 +443,57 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	}
 
 	// 左右スティックのうち、中心から遠い方の距離で判定する
-	dist := 0.0
-	if lx, ly := decodeStick(data[6], data[7], data[8]); lx >= 0 {
-		dist = math.Max(dist, math.Hypot((lx-jc.stickCenterL[0])/2048.0, (ly-jc.stickCenterL[1])/2048.0))
+	lx, ly := decodeStick(data[6], data[7], data[8])
+	rx, ry := decodeStick(data[9], data[10], data[11])
+	distOf := func(x, y float64, c [2]float64) float64 {
+		if x < 0 {
+			return 0 // このスティックは無い (Joy-Con 単体の反対側)
+		}
+		return math.Hypot((x-c[0])/2048.0, (y-c[1])/2048.0)
 	}
-	if rx, ry := decodeStick(data[9], data[10], data[11]); rx >= 0 {
-		dist = math.Max(dist, math.Hypot((rx-jc.stickCenterR[0])/2048.0, (ry-jc.stickCenterR[1])/2048.0))
+	dl, dr := distOf(lx, ly, jc.stickCenterL), distOf(rx, ry, jc.stickCenterR)
+	dist := math.Max(dl, dr)
+
+	pos := [4]float64{lx, ly, rx, ry}
+	move := math.Max(math.Hypot(pos[0]-jc.stickAnchor[0], pos[1]-jc.stickAnchor[1]),
+		math.Hypot(pos[2]-jc.stickAnchor[2], pos[3]-jc.stickAnchor[3])) / 2048.0
+	if move <= stickStillEps {
+		jc.stickStill++
+	} else {
+		jc.stickAnchor, jc.stickStill = pos, 0
+	}
+	if jc.stickEngaged {
+		jc.stickPeak = math.Max(jc.stickPeak, dist)
+	}
+
+	recenter := func() {
+		if lx >= 0 && dl <= stickRestMax {
+			jc.stickCenterL = [2]float64{lx, ly}
+		}
+		if rx >= 0 && dr <= stickRestMax {
+			jc.stickCenterR = [2]float64{rx, ry}
+		}
+	}
+	rested := jc.stickStill >= stickRestFrames && dist <= stickRestMax
+
+	if jc.stickCooldown > 0 {
+		// 直前に切り替わったばかりなら保留。保留明けに状態が違っていれば、そこで1回だけ鳴らす。
+		jc.stickCooldown--
+		return StickNone
+	}
+
+	sprang := jc.stickPeak >= stickSpringRatio*dist || jc.stickStill >= stickLongRestFrames
+	if jc.stickEngaged && rested && dist > stickReleaseThreshold && sprang {
+		// 戻し閾値の外で止まった: バネで戻ってきたので「戻した」とし、そこを新しい中心にする
+		logf("%s stick recenter dist=%.3f peak=%.3f", jc.name, dist, jc.stickPeak)
+		recenter()
+		jc.stickEngaged = false
+		jc.stickCooldown = stickCooldownFrames
+		return StickReleased
+	}
+	if !jc.stickEngaged && rested && dist > 0 && dist < stickReleaseThreshold {
+		// 倒していない間の中心付近のずれを追従する。戻し閾値より外は「倒しかけ」かもしれないので追わない
+		recenter()
 	}
 
 	threshold := stickEngageThreshold
@@ -438,12 +501,6 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 		threshold = stickReleaseThreshold
 	}
 	engaged := dist > threshold
-
-	// 直前に切り替わったばかりなら保留。保留明けに状態が違っていれば、そこで1回だけ鳴らす。
-	if jc.stickCooldown > 0 {
-		jc.stickCooldown--
-		return StickNone
-	}
 	if engaged == jc.stickEngaged {
 		return StickNone
 	}
@@ -451,6 +508,7 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	jc.stickEngaged = engaged
 	jc.stickCooldown = stickCooldownFrames
 	if engaged {
+		jc.stickPeak = dist
 		return StickEngaged
 	}
 	return StickReleased

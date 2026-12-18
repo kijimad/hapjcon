@@ -1183,3 +1183,70 @@ func TestStalledLinkDropsRumble(t *testing.T) {
 		t.Error("pending rumble should be dropped")
 	}
 }
+
+// stickFrameXY は左スティックを中心 (2048,2048) から (dx,dy) 動かしたフレーム
+func stickFrameXY(dx, dy int) []byte {
+	x, y := 2048+dx, 2048+dy
+	f := make([]byte, 12)
+	f[0] = 0x30
+	f[6] = byte(x & 0xFF)
+	f[7] = byte(x>>8)&0x0F | byte(y&0x0F)<<4
+	f[8] = byte(y >> 4)
+	f[9], f[10], f[11] = 0x00, 0x08, 0x80
+	return f
+}
+
+func feed(jc *JoyCon, frame []byte, n int) []StickEvent {
+	var evs []StickEvent
+	for i := 0; i < n; i++ {
+		if e := jc.CheckStickEvent(frame); e != StickNone {
+			evs = append(evs, e)
+		}
+	}
+	return evs
+}
+
+// 離したスティックが戻し閾値の外で止まっても「戻した」になり、次の倒しでまた鳴る
+func TestStickRestsOffCenterThenReengages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	if evs := feed(jc, stickFrameXY(600, 0), 10); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Fatalf("flick = %v, want [engaged]", evs)
+	}
+	// バネで戻ったが 0.05 (約100カウント) ずれて止まる
+	evs := feed(jc, stickFrameXY(100, 0), stickRestFrames+stickCooldownFrames+5)
+	if len(evs) != 1 || evs[0] != StickReleased {
+		t.Fatalf("rest off-center = %v, want [released]", evs)
+	}
+	// 新しい中心から倒せばまた鳴る
+	if evs := feed(jc, stickFrameXY(600, 0), 10); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("re-tilt = %v, want [engaged]", evs)
+	}
+}
+
+// 少しだけ倒して保持しているのは「戻した」にしない
+func TestStickSlightHoldStaysEngaged(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	evs := feed(jc, stickFrameXY(140, 0), stickLongRestFrames-1)
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("slight hold = %v, want only [engaged]", evs)
+	}
+	// ただし中心付近で約2秒止まっていれば、離したとみなして次の倒しに備える
+	if evs := feed(jc, stickFrameXY(140, 0), 2); len(evs) != 1 || evs[0] != StickReleased {
+		t.Errorf("long rest = %v, want [released]", evs)
+	}
+}
+
+// ゆっくり倒しても、中心の追従に吸収されずに鳴る
+func TestStickSlowTiltStillEngages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	var evs []StickEvent
+	for dx := 0; dx <= 200; dx += 2 { // 1フレーム2カウントずつ (約1.5秒かけて倒す)
+		evs = append(evs, feed(jc, stickFrameXY(dx, 0), 1)...)
+	}
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("slow tilt = %v, want [engaged]", evs)
+	}
+}
