@@ -58,6 +58,7 @@ type JoyCon struct {
 	rumbleNext    [][4]byte  // 再生中・休止中に来た次のシーケンス (最新の1つだけ残す)
 	lastWrite     time.Time
 	wake          chan struct{} // 再生予約を入力ループに知らせる (容量1)
+	stats         linkStats     // 診断ログ用の1秒ごとの集計 (入力ループ専用)
 	restUntil     time.Time     // シーケンス終了後、この時刻まで次を鳴らさない
 }
 
@@ -508,6 +509,7 @@ func (jc *JoyCon) sendNextRumble() {
 		return
 	}
 	err := jc.sendRumbleRaw(d)
+	jc.stats.writes++
 	logf("%s write %s err=%v", jc.name, stepName(d), err)
 }
 
@@ -529,8 +531,9 @@ func runController(jc *JoyCon, h *hub, done <-chan struct{}) error {
 
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	statsTick := time.NewTicker(time.Second)
+	defer statsTick.Stop()
 	readErrors := 0
-	var lastReport time.Time
 	for {
 		// 次の送信期限にタイマーを合わせる (Go 1.23+ の Reset は古い発火を捨てる)
 		var due <-chan time.Time
@@ -545,6 +548,8 @@ func runController(jc *JoyCon, h *hub, done <-chan struct{}) error {
 		case <-jc.wake:
 			// 他台 (または自分) の操作で再生予約された: 送れるなら今すぐ送る
 			jc.sendNextRumble()
+		case <-statsTick.C:
+			jc.stats.flush(jc.name)
 		case <-due:
 			// 期限が来た送信 (停止など) はレポートを待たずに送る
 			jc.sendNextRumble()
@@ -558,15 +563,54 @@ func runController(jc *JoyCon, h *hub, done <-chan struct{}) error {
 				continue
 			}
 			readErrors = 0
-			if gap := time.Since(lastReport); gap > 30*time.Millisecond && !lastReport.IsZero() {
-				logf("%s report gap %v", jc.name, gap.Round(time.Millisecond))
-			}
-			lastReport = time.Now()
+			jc.stats.observe(jc.name, r.data, time.Now())
 			jc.handleReport(r.data, h)
 			// 入力レポートを受け取った直後は送信が最も通りやすい (hid-nintendo.c のコメント)
 			jc.sendNextRumble()
 		}
 	}
+}
+
+// linkStats は入力レポートの届き方を集計する。
+// レポート先頭の timer バイト (data[1]) は Joy-Con 側で 5ms ごとに進み、0x30 モードでは
+// 1レポートあたり +3 (=15ms)。これで「Joy-Con が送らなかった/届かなかった (欠落)」と
+// 「送られたが遅れて届いた (遅延)」を区別できる。
+type linkStats struct {
+	reports, lost, late, writes int
+	maxGap                      time.Duration
+	last                        time.Time
+	lastTimer                   byte
+}
+
+const reportTicks = 3 // 0x30 モードの1レポートあたりの timer 増分
+
+func (s *linkStats) observe(name string, data []byte, now time.Time) {
+	if len(data) < 2 || data[0] != 0x30 {
+		return
+	}
+	if !s.last.IsZero() {
+		gap := now.Sub(s.last)
+		missed := (int(data[1]-s.lastTimer) - reportTicks) / reportTicks
+		if missed > 0 {
+			s.lost += missed
+		}
+		if gap > 30*time.Millisecond {
+			if missed <= 0 {
+				s.late++
+			}
+			logf("%s report gap %v timer+%d", name, gap.Round(time.Millisecond), data[1]-s.lastTimer)
+		}
+		s.maxGap = max(s.maxGap, gap)
+	}
+	s.reports++
+	s.last, s.lastTimer = now, data[1]
+}
+
+// flush は1秒分の集計をログに出してリセットする。reports=0 なら無音 (レポート途絶)。
+func (s *linkStats) flush(name string) {
+	logf("%s stats reports=%d lost=%d late=%d maxgap=%v writes=%d",
+		name, s.reports, s.lost, s.late, s.maxGap.Round(time.Millisecond), s.writes)
+	s.reports, s.lost, s.late, s.writes, s.maxGap = 0, 0, 0, 0, 0
 }
 
 type readResult struct {

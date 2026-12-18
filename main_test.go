@@ -1064,3 +1064,23 @@ func TestPlayRumbleWakesLoop(t *testing.T) {
 		t.Fatal("playRumble should signal wake")
 	}
 }
+
+// timer バイトで欠落と遅延を区別する
+func TestLinkStatsLostVsLate(t *testing.T) {
+	var s linkStats
+	rep := func(timer byte, ms int) { s.observe("x", []byte{0x30, timer}, at(ms)) }
+	rep(0, 0)
+	rep(3, 15)   // 正常
+	rep(6, 60)   // 遅延: timer は+3なのに45ms後に届いた
+	rep(15, 75)  // 欠落: timer +9 = 2レポート抜け
+	rep(254, 90) // 255 を跨ぐ: 15 -> 254 は byte 差で 239。ここでは欠落として数える
+	if s.reports != 5 || s.late != 1 {
+		t.Errorf("reports=%d late=%d, want 5, 1", s.reports, s.late)
+	}
+	if s.lost < 2 {
+		t.Errorf("lost=%d, want >= 2", s.lost)
+	}
+	if s.maxGap != 45*time.Millisecond {
+		t.Errorf("maxGap=%v", s.maxGap)
+	}
+}
