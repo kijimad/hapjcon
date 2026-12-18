@@ -1,7 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"math"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -932,30 +936,36 @@ func TestNextRumbleClickTiming(t *testing.T) {
 	}
 }
 
-// 再生中に来たクリックは、今のクリックを送り切って休んでから鳴らす
-// (BTに書き込みを詰め込みすぎると切断されるため)
-func TestPlayRumbleRestsBetweenClicks(t *testing.T) {
+// 「押す→すぐ離す」は待たせずに送り、それ以上の連打はトークンが貯まるまで待たせる
+func TestPlayRumbleBurstThenThrottle(t *testing.T) {
 	jc := &JoyCon{}
 	jc.ClickPress()
 	jc.nextRumble(at(0)) // 一打
-	jc.ClickRelease()
-	jc.ClickPress() // 間に来たものは最新だけ残る
+	jc.ClickRelease()    // 再生中に来た離し
 	if got, _ := jc.nextRumble(at(15)); got != rumbleNeutral {
 		t.Fatalf("current click should finish with neutral, got %v", got)
 	}
-	restEnd := 15 + int(rumbleRest/time.Millisecond)
-	if due, ok := jc.nextDue(at(15)); !ok || due != rumbleRest {
-		t.Errorf("next click due = %v,%v want %v", due, ok, rumbleRest)
+	// 離しは休まずにすぐ鳴る (最小間隔だけ空ける)
+	if got, ok := jc.nextRumble(at(27)); !ok || got != releaseClick[0] {
+		t.Fatalf("release should play right away, got %v,%v", got, ok)
 	}
-	if _, ok := jc.nextRumble(at(restEnd - 1)); ok {
-		t.Fatal("should rest")
+	jc.nextRumble(at(42)) // 停止: ここでトークンを使い切る
+	jc.ClickPress()
+	jc.ClickRelease() // 間に来たものは最新だけ残る
+	due, ok := jc.nextDue(at(42))
+	// 4書き込みで使い切り、42ms で 1.4 個補充 → 2個まで残り 0.6 個 = 18ms 待ち
+	if !ok || due != 18*time.Millisecond {
+		t.Fatalf("3rd click should wait for tokens, due=%v,%v want 18ms", due, ok)
 	}
-	if got, ok := jc.nextRumble(at(restEnd)); !ok || got != pressClick[0] {
-		t.Errorf("after rest = %v,%v want latest (press) step", got, ok)
+	if _, ok := jc.nextRumble(at(42).Add(due - time.Millisecond)); ok {
+		t.Error("should not play before tokens refill")
+	}
+	if got, ok := jc.nextRumble(at(42).Add(due)); !ok || got != releaseClick[0] {
+		t.Errorf("after refill = %v,%v want latest (release) step", got, ok)
 	}
 }
 
-// 書き込み頻度の上限: 毎ms操作が来ても1クリック(2書き込み)ごとに休みが入る
+// 書き込み頻度の上限: 毎ms操作が来ても平均は writeRefill に1回 (+貯めておけるぶん) まで
 func TestRumbleWriteRateBounded(t *testing.T) {
 	jc := &JoyCon{}
 	writes, span := 0, 1000
@@ -965,8 +975,7 @@ func TestRumbleWriteRateBounded(t *testing.T) {
 			writes++
 		}
 	}
-	cycle := minWriteInterval + rumbleRest // 停止はレポートがあれば最短 minWriteInterval で出る
-	max := int(time.Duration(span)*time.Millisecond/cycle)*len(pressClick) + len(pressClick)
+	max := int(time.Duration(span)*time.Millisecond/writeRefill) + writeBurst
 	if writes > max {
 		t.Errorf("writes = %d in %dms, want <= %d", writes, span, max)
 	}
@@ -1082,5 +1091,95 @@ func TestLinkStatsLostVsLate(t *testing.T) {
 	}
 	if s.maxGap != 45*time.Millisecond {
 		t.Errorf("maxGap=%v", s.maxGap)
+	}
+}
+
+// TestReplayLog は診断ログの操作 (play) の時刻を送信スケジューラに再生し、メトリクスを出す。
+// 実機なしで送信方式の変更を比較するためのもの: HAPJCON_REPLAY=log go test -run TestReplayLog -v
+func TestReplayLog(t *testing.T) {
+	path := os.Getenv("HAPJCON_REPLAY")
+	if path == "" {
+		t.Skip("HAPJCON_REPLAY 未指定")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	type play struct {
+		at  time.Time
+		seq [][4]byte
+	}
+	var plays []play
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[1] != "play" {
+			continue
+		}
+		ts, err := time.Parse("15:04:05.000000", fields[0])
+		if err != nil {
+			continue
+		}
+		seq := pressClick
+		if fields[2] == "release" {
+			seq = releaseClick
+		}
+		// 時刻だけのパースは0年になり、ゼロ値 (1年) より前になってしまうので年をずらす
+		plays = append(plays, play{ts.AddDate(2000, 0, 0), seq})
+	}
+	if len(plays) == 0 {
+		t.Fatal("play が見つからない")
+	}
+
+	// 1ms 刻みで時間を進め、毎ms 送信機会を与える (タイマー駆動のループに相当)
+	jc := &JoyCon{}
+	var lat []float64
+	lost, writes, peak := 0, 0, 0
+	var pendingAt time.Time
+	secStart := plays[0].at
+	pi := 0
+	end := plays[len(plays)-1].at.Add(time.Second)
+	for now := plays[0].at; now.Before(end); now = now.Add(time.Millisecond) {
+		for pi < len(plays) && !plays[pi].at.After(now) {
+			if !pendingAt.IsZero() {
+				lost++
+			}
+			jc.playRumble(plays[pi].seq)
+			pendingAt = plays[pi].at
+			pi++
+		}
+		if now.Sub(secStart) >= time.Second {
+			peak = max(peak, writes)
+			writes, secStart = 0, now
+		}
+		if d, ok := jc.nextRumble(now); ok {
+			writes++
+			if d != rumbleNeutral && !pendingAt.IsZero() {
+				lat = append(lat, float64(now.Sub(pendingAt).Milliseconds()))
+				pendingAt = time.Time{}
+			}
+		}
+	}
+	slices.Sort(lat)
+	q := func(p float64) float64 { return lat[min(len(lat)-1, int(p*float64(len(lat))))] }
+	t.Logf("plays=%d latency p50=%.0fms p90=%.0fms p99=%.0fms max=%.0fms lost=%d (%.1f%%) peak writes/s=%d",
+		len(plays), q(.5), q(.9), q(.99), lat[len(lat)-1], lost, 100*float64(lost)/float64(len(plays)), peak)
+}
+
+// 入力レポートが途絶えたリンクには書き込まず、予約も捨てる
+func TestStalledLinkDropsRumble(t *testing.T) {
+	jc := &JoyCon{}
+	jc.stats.observe("x", []byte{0x30, 0}, at(0))
+	if jc.stalled(at(500)) {
+		t.Error("500ms silence should not be stalled yet")
+	}
+	if !jc.stalled(at(1500)) {
+		t.Fatal("1.5s silence should be stalled")
+	}
+	jc.ClickPress()
+	jc.dropRumble()
+	if _, ok := jc.nextDue(at(1500)); ok {
+		t.Error("pending rumble should be dropped")
 	}
 }

@@ -6,7 +6,7 @@
 import collections
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # (キー, 説明, 単位, 目標, 比較) 。比較は "<=" か ">="
 TARGETS = [
@@ -26,11 +26,17 @@ LINE = re.compile(r"^(\d\d:\d\d:\d\d\.\d+) (.*)$")
 
 
 def parse(paths):
+    # ログは時刻のみなので、時刻が大きく戻ったら日付をまたいだとみなす
+    day, prev = timedelta(0), None
     for p in paths:
         for raw in open(p, encoding="utf-8"):
             m = LINE.match(raw.rstrip("\n"))
             if m:
-                yield datetime.strptime(m.group(1), "%H:%M:%S.%f"), m.group(2)
+                t = datetime.strptime(m.group(1), "%H:%M:%S.%f")
+                if prev and t + day < prev - timedelta(hours=12):
+                    day += timedelta(days=1)
+                prev = t + day
+                yield prev, m.group(2)
 
 
 def pct(xs, q):

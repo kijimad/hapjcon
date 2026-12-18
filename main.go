@@ -59,7 +59,8 @@ type JoyCon struct {
 	lastWrite     time.Time
 	wake          chan struct{} // 再生予約を入力ループに知らせる (容量1)
 	stats         linkStats     // 診断ログ用の1秒ごとの集計 (入力ループ専用)
-	restUntil     time.Time     // シーケンス終了後、この時刻まで次を鳴らさない
+	tokens        float64       // 書き込みに使えるトークン (writeBurst まで)
+	tokensAt      time.Time     // tokens を最後に補充した時刻
 }
 
 var controllerTypes = []struct {
@@ -196,10 +197,13 @@ const (
 	clickStep = 15 * time.Millisecond
 	// 書き込み同士の最小間隔。レポートは塊で届くことがあり、その中で書き込みが連続しないようにする
 	minWriteInterval = 12 * time.Millisecond
-	// クリック後の休み。BTへの書き込みが詰まると Joy-Con が切断され、同じアダプタの
-	// ヘッドホンも途切れる。hid-nintendo は BT で出力間隔を 60ms 以上空けている
-	// (JC_SUBCMD_RATE_LIMITER_BT_MS)。一打→停止は連続で送り、その後ここで休んで平均頻度を抑える。
-	rumbleRest = 45 * time.Millisecond
+	// 書き込み頻度の上限 (トークンバケット)。BTへの書き込みが詰まると Joy-Con が切断され、
+	// 同じアダプタのヘッドホンも途切れる (hid-nintendo も BT では出力間隔を空けている:
+	// JC_SUBCMD_RATE_LIMITER_BT_MS)。平均は writeRefill に1回までに抑えつつ、
+	// 「押す→すぐ離す」の2クリック (4書き込み) は待たせずに送れるよう writeBurst 回までは貯められる。
+	// 固定の休み (旧 45ms) だと素早い離しが最大約60ms遅れていた。
+	writeBurst  = 4
+	writeRefill = 30 * time.Millisecond
 )
 
 // playRumble はシーケンスを再生予約する。空いていれば次の送信機会に即再生し、
@@ -222,8 +226,10 @@ func (jc *JoyCon) nextRumble(now time.Time) ([4]byte, bool) {
 	if now.Sub(jc.lastWrite) < minWriteInterval {
 		return [4]byte{}, false
 	}
+	jc.refill(now)
 	if len(jc.rumbleSeq) == 0 {
-		if now.Before(jc.restUntil) || jc.rumbleNext == nil {
+		// 新しいクリックは最後 (停止) まで送れるだけのトークンがあるときだけ始める
+		if jc.rumbleNext == nil || jc.tokens < float64(len(jc.rumbleNext)) {
 			return [4]byte{}, false
 		}
 		jc.rumbleSeq, jc.rumbleNext = jc.rumbleNext, nil
@@ -231,10 +237,28 @@ func (jc *JoyCon) nextRumble(now time.Time) ([4]byte, bool) {
 	d := jc.rumbleSeq[0]
 	jc.rumbleSeq = jc.rumbleSeq[1:]
 	jc.lastWrite = now
-	if len(jc.rumbleSeq) == 0 {
-		jc.restUntil = now.Add(rumbleRest)
-	}
+	jc.tokens--
 	return d, true
+}
+
+// refill は経過時間ぶんトークンを補充する (ゼロ値の JoyCon は満タンから始まる)
+func (jc *JoyCon) refill(now time.Time) {
+	if jc.tokensAt.IsZero() {
+		jc.tokens, jc.tokensAt = writeBurst, now
+		return
+	}
+	jc.tokens = min(writeBurst, jc.tokens+float64(now.Sub(jc.tokensAt))/float64(writeRefill))
+	jc.tokensAt = now
+}
+
+// dropRumble は予約中の振動を捨てる (届かない相手に溜めないため)
+func (jc *JoyCon) dropRumble() {
+	jc.rumbleMu.Lock()
+	defer jc.rumbleMu.Unlock()
+	if len(jc.rumbleSeq) > 0 || jc.rumbleNext != nil {
+		logf("%s drop rumble (stalled)", jc.name)
+	}
+	jc.rumbleSeq, jc.rumbleNext = nil, nil
 }
 
 // nextDue は次の送信をレポートを待たずに行うべきまでの時間を返す。予定が無ければ false。
@@ -246,12 +270,23 @@ func (jc *JoyCon) nextDue(now time.Time) (time.Duration, bool) {
 		return jc.lastWrite.Add(clickStep).Sub(now), true
 	case jc.rumbleNext != nil:
 		at := jc.lastWrite.Add(minWriteInterval)
-		if jc.restUntil.After(at) {
-			at = jc.restUntil
+		if !jc.tokensAt.IsZero() {
+			// トークンが足りるまで待つ
+			short := float64(len(jc.rumbleNext)) - min(writeBurst, jc.tokens+float64(now.Sub(jc.tokensAt))/float64(writeRefill))
+			if short > 0 {
+				at = latest(at, now.Add(time.Duration(short*float64(writeRefill))))
+			}
 		}
 		return at.Sub(now), true
 	}
 	return 0, false
+}
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 // Magic Trackpad 風のクリック。
@@ -502,9 +537,24 @@ func stepName(d [4]byte) string {
 	return fmt.Sprintf("% x", d)
 }
 
+// この時間入力レポートが来なければ、リンクが止まっているとみなして書き込まない。
+// OS が切断と判定するまで (BT の監視タイムアウト) 最大20秒ほどかかり、その間に書き込んでも
+// 届かないうえ、アダプタの送信待ちを増やして他の機器 (ヘッドホン等) を巻き込みうる。
+const stallTimeout = time.Second
+
+// stalled は入力レポートが stallTimeout 以上途絶えているか
+func (jc *JoyCon) stalled(now time.Time) bool {
+	return !jc.stats.last.IsZero() && now.Sub(jc.stats.last) > stallTimeout
+}
+
 // sendNextRumble は今回のレポートで送るべきものがあれば送る
 func (jc *JoyCon) sendNextRumble() {
-	d, ok := jc.nextRumble(time.Now())
+	now := time.Now()
+	if jc.stalled(now) {
+		jc.dropRumble()
+		return
+	}
+	d, ok := jc.nextRumble(now)
 	if !ok {
 		return
 	}
@@ -549,6 +599,9 @@ func runController(jc *JoyCon, h *hub, done <-chan struct{}) error {
 			// 他台 (または自分) の操作で再生予約された: 送れるなら今すぐ送る
 			jc.sendNextRumble()
 		case <-statsTick.C:
+			if jc.stalled(time.Now()) {
+				logf("%s stalled (no report for %v)", jc.name, time.Since(jc.stats.last).Round(time.Millisecond))
+			}
 			jc.stats.flush(jc.name)
 		case <-due:
 			// 期限が来た送信 (停止など) はレポートを待たずに送る
