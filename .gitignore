@@ -1,1 +1,8 @@
+# ビルド成果物
 hapjcon
+
+# 診断ログ (go run . -log hapjcon.log)
+*.log
+
+# btmon の記録 (sudo btmon -w bt.snoop)
+*.snoop

@@ -1,11 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"math"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -105,7 +105,7 @@ func TestCheckButtonEvent(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			jc := &JoyCon{prevButton: tt.prevBtn, rumbleCh: make(chan []rumbleCmd, 2)}
+			jc := &JoyCon{prevButton: tt.prevBtn}
 			got := jc.CheckButtonEvent(tt.data)
 			if got != tt.want {
 				t.Errorf("CheckButtonEvent() = %v, want %v", got, tt.want)
@@ -115,7 +115,7 @@ func TestCheckButtonEvent(t *testing.T) {
 }
 
 func TestCheckButtonEventSequence(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Initial: no buttons → no event
 	data := []byte{0x30, 0, 0, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0}
@@ -142,7 +142,7 @@ func TestCheckButtonEventSequence(t *testing.T) {
 }
 
 func TestCalibrate(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Too short data
 	jc.Calibrate([]byte{0x30, 0, 0})
@@ -183,12 +183,12 @@ func TestCalibrate(t *testing.T) {
 }
 
 func TestCheckStickEvent(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Calibrate at center
 	center := make([]byte, 12)
 	center[0] = 0x30
-	center[6], center[7], center[8] = 0x00, 0x08, 0x80 // L stick center
+	center[6], center[7], center[8] = 0x00, 0x08, 0x80   // L stick center
 	center[9], center[10], center[11] = 0x00, 0x08, 0x80 // R stick center
 	jc.Calibrate(center)
 
@@ -198,7 +198,7 @@ func TestCheckStickEvent(t *testing.T) {
 	}
 
 	// Not calibrated → StickNone
-	jc2 := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc2 := &JoyCon{}
 	if got := jc2.CheckStickEvent(center); got != StickNone {
 		t.Errorf("uncalibrated = %v, want StickNone", got)
 	}
@@ -210,7 +210,7 @@ func TestCheckStickEvent(t *testing.T) {
 }
 
 func TestCheckStickEventEngageRelease(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Calibrate at a known center
 	center := make([]byte, 12)
@@ -229,8 +229,7 @@ func TestCheckStickEventEngageRelease(t *testing.T) {
 	center[11] = 0x80
 	jc.Calibrate(center)
 
-	// Move left stick far from center (threshold = 0.3, distance normalized by /2048)
-	// Need distance > 0.3 * 2048 = 614.4
+	// Move left stick far from center (distance normalized by /2048)
 	// Move X by +700: new X = 2048+700 = 2748 = 0xABC
 	// d0 = 0xBC, d1 low = 0xA → d1 = 0x0A (y low nibble = 0)
 	// y stays same: d1 high = 0x0, d2 = 0x80 → d1 = 0x0A, but y = (0x0A >> 4) | 0x80<<4 = 0 | 0x800 = 2048
@@ -248,8 +247,8 @@ func TestCheckStickEventEngageRelease(t *testing.T) {
 	dx := (lx - 2048.0) / 2048.0
 	dy := (ly - 2048.0) / 2048.0
 	dist := math.Sqrt(dx*dx + dy*dy)
-	if dist <= stickThreshold {
-		t.Fatalf("test setup error: distance=%v should exceed threshold=%v", dist, stickThreshold)
+	if dist <= stickEngageThreshold {
+		t.Fatalf("test setup error: distance=%v should exceed threshold=%v", dist, stickEngageThreshold)
 	}
 
 	// Engage
@@ -262,6 +261,8 @@ func TestCheckStickEventEngageRelease(t *testing.T) {
 		t.Errorf("stay engaged = %v, want StickNone", got)
 	}
 
+	holdStick(t, jc, moved)
+
 	// Return to center → StickReleased
 	if got := jc.CheckStickEvent(center); got != StickReleased {
 		t.Errorf("release = %v, want StickReleased", got)
@@ -269,7 +270,7 @@ func TestCheckStickEventEngageRelease(t *testing.T) {
 }
 
 func TestNextPacket(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	for i := byte(0); i < 16; i++ {
 		got := jc.nextPacket()
@@ -282,158 +283,6 @@ func TestNextPacket(t *testing.T) {
 	got := jc.nextPacket()
 	if got != 0 {
 		t.Errorf("nextPacket() after 16 = %d, want 0", got)
-	}
-}
-
-func TestEnqueueRumble(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-
-	seq1 := []rumbleCmd{{[4]byte{1, 0, 0, 0}, 0}}
-	seq2 := []rumbleCmd{{[4]byte{2, 0, 0, 0}, 0}}
-	seq3 := []rumbleCmd{{[4]byte{3, 0, 0, 0}, 0}}
-
-	// Fill queue
-	jc.enqueueRumble(seq1)
-	jc.enqueueRumble(seq2)
-
-	// Queue full (cap=2), enqueue should drop oldest
-	jc.enqueueRumble(seq3)
-
-	// Drain and check: should get seq2 then seq3 (seq1 was dropped)
-	got1 := <-jc.rumbleCh
-	got2 := <-jc.rumbleCh
-
-	if got1[0].data[0] != 2 {
-		t.Errorf("first dequeued = %v, want seq2 (data[0]=2)", got1[0].data[0])
-	}
-	if got2[0].data[0] != 3 {
-		t.Errorf("second dequeued = %v, want seq3 (data[0]=3)", got2[0].data[0])
-	}
-}
-
-func TestEnqueueRumbleNonBlocking(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-
-	// Should not block even when queue is full
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 10; i++ {
-			jc.enqueueRumble([]rumbleCmd{{[4]byte{byte(i), 0, 0, 0}, 0}})
-		}
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(1 * time.Second):
-		t.Fatal("enqueueRumble blocked")
-	}
-}
-
-func TestKnownMACsPersistence(t *testing.T) {
-	// Use a temp directory
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	// Ensure config dir exists
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	os.MkdirAll(configDir, 0755)
-
-	// Reset global state
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	// Save some MACs
-	knownMACsMu.Lock()
-	knownMACs = append(knownMACs,
-		struct{ mac, name string }{"AA:BB:CC:DD:EE:01", "Joy-Con (L)"},
-		struct{ mac, name string }{"AA:BB:CC:DD:EE:02", "Joy-Con (R)"},
-	)
-	saveKnownMACs()
-	knownMACsMu.Unlock()
-
-	// Verify file exists
-	p := filepath.Join(configDir, "known_devices")
-	data, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatalf("known_devices not created: %v", err)
-	}
-	if !strings.Contains(string(data), "AA:BB:CC:DD:EE:01") {
-		t.Error("file should contain first MAC")
-	}
-
-	// Reset and reload
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-
-	if len(knownMACs) != 2 {
-		t.Fatalf("loaded %d MACs, want 2", len(knownMACs))
-	}
-	if knownMACs[0].mac != "AA:BB:CC:DD:EE:01" || knownMACs[0].name != "Joy-Con (L)" {
-		t.Errorf("MAC[0] = %+v", knownMACs[0])
-	}
-	if knownMACs[1].mac != "AA:BB:CC:DD:EE:02" || knownMACs[1].name != "Joy-Con (R)" {
-		t.Errorf("MAC[1] = %+v", knownMACs[1])
-	}
-}
-
-func TestLoadKnownMACsDedup(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	os.MkdirAll(configDir, 0755)
-
-	// Write file with duplicate
-	p := filepath.Join(configDir, "known_devices")
-	os.WriteFile(p, []byte("AA:BB:CC:DD:EE:01 Joy-Con (L)\nAA:BB:CC:DD:EE:01 Joy-Con (L)\n"), 0644)
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 1 {
-		t.Errorf("loaded %d MACs, want 1 (dedup)", len(knownMACs))
-	}
-}
-
-func TestLoadKnownMACsSkipsBadLines(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	os.MkdirAll(configDir, 0755)
-
-	p := filepath.Join(configDir, "known_devices")
-	os.WriteFile(p, []byte("bad-line-no-space\n\nAA:BB:CC:DD:EE:01 Joy-Con (R)\n"), 0644)
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 1 {
-		t.Errorf("loaded %d MACs, want 1", len(knownMACs))
 	}
 }
 
@@ -550,7 +399,7 @@ func TestEncodeRumbleDeterministic(t *testing.T) {
 
 func TestCheckButtonEventAllThreeBytes(t *testing.T) {
 	// Press in byte 4 (second button byte)
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	data := []byte{0x30, 0, 0, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0}
 	jc.CheckButtonEvent(data) // initialize prevButton
 
@@ -574,7 +423,7 @@ func TestCheckButtonEventAllThreeBytes(t *testing.T) {
 }
 
 func TestCheckButtonEventMultipleSimultaneousPress(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	data := []byte{0x30, 0, 0, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0}
 	jc.CheckButtonEvent(data) // init
 
@@ -596,7 +445,7 @@ func TestCheckButtonEventMultipleSimultaneousPress(t *testing.T) {
 }
 
 func TestCheckButtonEvent0x3FSequence(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// 0x3F uses bytes 1-3 instead of 3-5
 	data := []byte{0x3F, 0x00, 0x00, 0x00, 0, 0}
@@ -614,7 +463,7 @@ func TestCheckButtonEvent0x3FSequence(t *testing.T) {
 }
 
 func TestCheckButtonEventEmptyData(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	if got := jc.CheckButtonEvent(nil); got != ButtonNone {
 		t.Errorf("nil data = %v, want ButtonNone", got)
 	}
@@ -625,7 +474,7 @@ func TestCheckButtonEventEmptyData(t *testing.T) {
 
 func TestCheckButtonEventPrevButtonState(t *testing.T) {
 	// Verify prevButton is correctly updated
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	data := []byte{0x30, 0, 0, 0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0, 0}
 	jc.CheckButtonEvent(data)
 	if jc.prevButton != [3]byte{0xAA, 0xBB, 0xCC} {
@@ -636,12 +485,12 @@ func TestCheckButtonEventPrevButtonState(t *testing.T) {
 // --- Calibrate 追加テスト ---
 
 func TestCalibrateWithZeroStick(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Left stick all zero (decodeStick returns -1,-1), right stick has data
 	data := make([]byte, 12)
 	data[0] = 0x30
-	data[6], data[7], data[8] = 0, 0, 0    // L: zero
+	data[6], data[7], data[8] = 0, 0, 0            // L: zero
 	data[9], data[10], data[11] = 0x00, 0x08, 0x80 // R: valid
 
 	jc.Calibrate(data)
@@ -659,7 +508,7 @@ func TestCalibrateWithZeroStick(t *testing.T) {
 }
 
 func TestCalibrateOverwrite(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// First calibration
 	data1 := make([]byte, 12)
@@ -682,7 +531,7 @@ func TestCalibrateOverwrite(t *testing.T) {
 }
 
 func TestCalibrateExactly12Bytes(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	data := make([]byte, 12)
 	data[0] = 0x30
 	data[6], data[7], data[8] = 0x00, 0x08, 0x80
@@ -694,7 +543,7 @@ func TestCalibrateExactly12Bytes(t *testing.T) {
 }
 
 func TestCalibrate11Bytes(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	data := make([]byte, 11)
 	data[0] = 0x30
 	jc.Calibrate(data)
@@ -706,7 +555,7 @@ func TestCalibrate11Bytes(t *testing.T) {
 // --- CheckStickEvent 追加テスト ---
 
 func TestCheckStickEventRightStickOnly(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	center := make([]byte, 12)
 	center[0] = 0x30
@@ -723,7 +572,7 @@ func TestCheckStickEventRightStickOnly(t *testing.T) {
 	rx, _ := decodeStick(moved[9], moved[10], moved[11])
 	cx, _ := decodeStick(center[9], center[10], center[11])
 	dx := (rx - cx) / 2048.0
-	if math.Abs(dx) <= stickThreshold {
+	if math.Abs(dx) <= stickEngageThreshold {
 		t.Fatal("test setup: right stick should exceed threshold")
 	}
 
@@ -731,13 +580,14 @@ func TestCheckStickEventRightStickOnly(t *testing.T) {
 		t.Errorf("right stick engage = %v, want StickEngaged", got)
 	}
 
+	holdStick(t, jc, moved)
 	if got := jc.CheckStickEvent(center); got != StickReleased {
 		t.Errorf("right stick release = %v, want StickReleased", got)
 	}
 }
 
 func TestCheckStickEventBothSticksEngaged(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	center := make([]byte, 12)
 	center[0] = 0x30
@@ -762,6 +612,7 @@ func TestCheckStickEventBothSticksEngaged(t *testing.T) {
 	copy(partial, center)
 	partial[9] = 0xBC
 	partial[10] = 0x0A
+	holdStick(t, jc, moved)
 	if got := jc.CheckStickEvent(partial); got != StickNone {
 		t.Errorf("one still engaged = %v, want StickNone", got)
 	}
@@ -772,41 +623,108 @@ func TestCheckStickEventBothSticksEngaged(t *testing.T) {
 	}
 }
 
+var (
+	engageCounts  = int(math.Floor(stickEngageThreshold * 2048))
+	releaseCounts = int(math.Floor(stickReleaseThreshold * 2048))
+)
+
+// stickFrame は中心(2048,2048)から左スティックXだけdxカウント動かしたフレームを返す
+func stickFrame(dx int) []byte {
+	x := 2048 + dx
+	f := make([]byte, 12)
+	f[0] = 0x30
+	f[6] = byte(x & 0xFF)
+	f[7] = byte(x>>8) & 0x0F
+	f[8] = 0x80
+	f[9], f[10], f[11] = 0x00, 0x08, 0x80
+	return f
+}
+
 func TestCheckStickEventThresholdBoundary(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrame(0))
 
-	center := make([]byte, 12)
-	center[0] = 0x30
-	center[6], center[7], center[8] = 0x00, 0x08, 0x80
-	center[9], center[10], center[11] = 0x00, 0x08, 0x80
-	jc.Calibrate(center)
-
-	// Move just below threshold (0.3 * 2048 = 614.4)
-	// Move X by +600: X = 2048+600 = 2648 = 0xA58
-	// d0 = 0x58, d1 low nibble = 0xA → d1 = 0x0A, d2 = 0x80
-	belowThresh := make([]byte, 12)
-	copy(belowThresh, center)
-	belowThresh[6] = 0x58
-	belowThresh[7] = 0x0A
-	belowThresh[8] = 0x80
-
-	// Verify distance is below threshold
-	lx, ly := decodeStick(belowThresh[6], belowThresh[7], belowThresh[8])
-	cx, cy := decodeStick(center[6], center[7], center[8])
-	dx := (lx - cx) / 2048.0
-	dy := (ly - cy) / 2048.0
-	dist := math.Sqrt(dx*dx + dy*dy)
-	if dist > stickThreshold {
-		t.Skipf("test setup: distance %v exceeds threshold %v, adjust test values", dist, stickThreshold)
-	}
-
-	if got := jc.CheckStickEvent(belowThresh); got != StickNone {
-		t.Errorf("below threshold = %v, want StickNone (dist=%v)", got, dist)
+	// 倒し閾値のすぐ下では鳴らない
+	if got := jc.CheckStickEvent(stickFrame(engageCounts - 3)); got != StickNone {
+		t.Errorf("below engage threshold = %v, want StickNone", got)
 	}
 }
 
+func TestCheckStickEventSlightTilt(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrame(0))
+
+	// 可動域の5%程度 (約100カウント) の微弱な倒しで反応する
+	if got := jc.CheckStickEvent(stickFrame(100)); got != StickEngaged {
+		t.Errorf("slight tilt = %v, want StickEngaged", got)
+	}
+}
+
+// holdStick は保留期間ぶん同じフレームを流し、その間イベントが出ないことを確認する
+func holdStick(t *testing.T, jc *JoyCon, frame []byte) {
+	t.Helper()
+	for i := 0; i < stickCooldownFrames; i++ {
+		if got := jc.CheckStickEvent(frame); got != StickNone {
+			t.Fatalf("hold frame %d = %v, want StickNone", i, got)
+		}
+	}
+}
+
+func TestCheckStickEventHysteresis(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrame(0))
+
+	if got := jc.CheckStickEvent(stickFrame(200)); got != StickEngaged {
+		t.Fatalf("engage = %v, want StickEngaged", got)
+	}
+	holdStick(t, jc, stickFrame(200))
+	// 倒し閾値と戻し閾値の間を行き来しても鳴らない
+	for _, dx := range []int{engageCounts - 5, releaseCounts + 5, engageCounts - 2, releaseCounts + 2} {
+		if got := jc.CheckStickEvent(stickFrame(dx)); got != StickNone {
+			t.Errorf("dx=%d in hysteresis band = %v, want StickNone", dx, got)
+		}
+	}
+	// 戻し閾値を下回ったら戻し判定
+	if got := jc.CheckStickEvent(stickFrame(releaseCounts - 5)); got != StickReleased {
+		t.Errorf("release = %v, want StickReleased", got)
+	}
+	holdStick(t, jc, stickFrame(releaseCounts-5))
+	// 戻った後、帯域内に入っても再度は鳴らない
+	if got := jc.CheckStickEvent(stickFrame(engageCounts - 5)); got != StickNone {
+		t.Errorf("re-enter band = %v, want StickNone", got)
+	}
+}
+
+func TestCheckStickEventChatterSuppressed(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrame(0))
+
+	if got := jc.CheckStickEvent(stickFrame(200)); got != StickEngaged {
+		t.Fatalf("engage = %v, want StickEngaged", got)
+	}
+	// 境界をまたいで激しく揺れても、保留中は1回も鳴らない
+	events := 0
+	for i := 0; i < stickCooldownFrames; i++ {
+		dx := 200
+		if i%2 == 0 {
+			dx = 0
+		}
+		if jc.CheckStickEvent(stickFrame(dx)) != StickNone {
+			events++
+		}
+	}
+	if events != 0 {
+		t.Errorf("chatter produced %d events during cooldown, want 0", events)
+	}
+	// 保留明けに中心で落ち着いていれば、戻しを1回だけ鳴らす
+	if got := jc.CheckStickEvent(stickFrame(0)); got != StickReleased {
+		t.Errorf("after cooldown = %v, want StickReleased", got)
+	}
+	holdStick(t, jc, stickFrame(0))
+}
+
 func TestCheckStickEventWrongReportType(t *testing.T) {
-	jc := &JoyCon{calibrated: true, rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{calibrated: true}
 	data := make([]byte, 12)
 	data[0] = 0x3F // not 0x30
 	if got := jc.CheckStickEvent(data); got != StickNone {
@@ -817,7 +735,7 @@ func TestCheckStickEventWrongReportType(t *testing.T) {
 // --- nextPacket 追加テスト ---
 
 func TestNextPacketMultipleWraps(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Run through multiple full cycles
 	for cycle := range 3 {
@@ -831,311 +749,9 @@ func TestNextPacketMultipleWraps(t *testing.T) {
 }
 
 func TestNextPacketStartsAtZero(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 	if got := jc.nextPacket(); got != 0 {
 		t.Errorf("first packet = %d, want 0", got)
-	}
-}
-
-// --- enqueueRumble 追加テスト ---
-
-func TestEnqueueRumbleEmptyQueue(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-	seq := []rumbleCmd{{[4]byte{0x42, 0, 0, 0}, 10 * time.Millisecond}}
-	jc.enqueueRumble(seq)
-
-	select {
-	case got := <-jc.rumbleCh:
-		if got[0].data[0] != 0x42 {
-			t.Errorf("data = 0x%02X, want 0x42", got[0].data[0])
-		}
-		if got[0].duration != 10*time.Millisecond {
-			t.Errorf("duration = %v, want 10ms", got[0].duration)
-		}
-	default:
-		t.Fatal("queue should not be empty")
-	}
-}
-
-func TestEnqueueRumbleMultiStepSequence(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-
-	// Enqueue a multi-step sequence (like ClickDown)
-	seq := []rumbleCmd{
-		{[4]byte{0x80, 0xC8, 0xC0, 0x72}, 35 * time.Millisecond},
-		{[4]byte{0x80, 0x60, 0xC0, 0x58}, 15 * time.Millisecond},
-		{rumbleNeutral, 0},
-	}
-	jc.enqueueRumble(seq)
-
-	got := <-jc.rumbleCh
-	if len(got) != 3 {
-		t.Fatalf("sequence length = %d, want 3", len(got))
-	}
-	if got[0].data != [4]byte{0x80, 0xC8, 0xC0, 0x72} {
-		t.Errorf("step 0 data = %v", got[0].data)
-	}
-	if got[2].data != rumbleNeutral {
-		t.Errorf("step 2 data = %v, want neutral %v", got[2].data, rumbleNeutral)
-	}
-}
-
-func TestEnqueueRumbleConcurrent(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-
-	var wg sync.WaitGroup
-	// Multiple goroutines enqueue concurrently
-	for i := range 10 {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := range 20 {
-				jc.enqueueRumble([]rumbleCmd{{[4]byte{byte(id), byte(j), 0, 0}, 0}})
-			}
-		}(i)
-	}
-
-	// Drain in parallel to avoid blocking
-	drainDone := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case <-jc.rumbleCh:
-			case <-drainDone:
-				return
-			}
-		}
-	}()
-
-	// All goroutines should complete without deadlock
-	ch := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	select {
-	case <-ch:
-	case <-time.After(5 * time.Second):
-		t.Fatal("concurrent enqueueRumble deadlocked")
-	}
-	close(drainDone)
-}
-
-func TestEnqueueRumbleOverflowMultipleTimes(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
-
-	// Overflow many times
-	for i := range 20 {
-		jc.enqueueRumble([]rumbleCmd{{[4]byte{byte(i), 0, 0, 0}, 0}})
-	}
-
-	// Should have the last 2 (or at least the latest)
-	count := 0
-	for {
-		select {
-		case <-jc.rumbleCh:
-			count++
-		default:
-			goto done
-		}
-	}
-done:
-	if count == 0 {
-		t.Error("queue should not be empty after enqueue")
-	}
-	if count > 2 {
-		t.Errorf("queue should have at most 2 items, got %d", count)
-	}
-}
-
-// --- knownMACs 追加テスト ---
-
-func TestLoadKnownMACsNoFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	// No file exists → should not panic or error
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 0 {
-		t.Errorf("loaded %d MACs from non-existent file", len(knownMACs))
-	}
-}
-
-func TestSaveKnownMACsCreatesDir(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	knownMACsMu.Lock()
-	knownMACs = []struct{ mac, name string }{
-		{"11:22:33:44:55:66", "Joy-Con (L)"},
-	}
-	saveKnownMACs()
-	knownMACsMu.Unlock()
-
-	// Verify directory was created
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	info, err := os.Stat(configDir)
-	if err != nil {
-		t.Fatalf("config dir not created: %v", err)
-	}
-	if !info.IsDir() {
-		t.Error("config path is not a directory")
-	}
-}
-
-func TestKnownMACsNameWithSpaces(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACs = append(knownMACs, struct{ mac, name string }{"AA:BB:CC:DD:EE:FF", "Nintendo Switch Pro Controller"})
-	saveKnownMACs()
-	knownMACsMu.Unlock()
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 1 {
-		t.Fatalf("loaded %d MACs, want 1", len(knownMACs))
-	}
-	if knownMACs[0].name != "Nintendo Switch Pro Controller" {
-		t.Errorf("name = %q, want 'Nintendo Switch Pro Controller'", knownMACs[0].name)
-	}
-}
-
-func TestKnownMACsRoundTripMultiple(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	entries := []struct{ mac, name string }{
-		{"AA:BB:CC:DD:EE:01", "Joy-Con (L)"},
-		{"AA:BB:CC:DD:EE:02", "Joy-Con (R)"},
-		{"AA:BB:CC:DD:EE:03", "Pro Controller"},
-	}
-
-	knownMACsMu.Lock()
-	knownMACs = entries
-	saveKnownMACs()
-	knownMACsMu.Unlock()
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 3 {
-		t.Fatalf("loaded %d MACs, want 3", len(knownMACs))
-	}
-	for i, want := range entries {
-		if knownMACs[i].mac != want.mac || knownMACs[i].name != want.name {
-			t.Errorf("MAC[%d] = %+v, want %+v", i, knownMACs[i], want)
-		}
-	}
-}
-
-func TestLoadKnownMACsPreservesExisting(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	os.MkdirAll(configDir, 0755)
-	p := filepath.Join(configDir, "known_devices")
-	os.WriteFile(p, []byte("AA:BB:CC:DD:EE:02 Joy-Con (R)\n"), 0644)
-
-	// Pre-populate knownMACs with one entry
-	knownMACsMu.Lock()
-	knownMACs = []struct{ mac, name string }{
-		{"AA:BB:CC:DD:EE:01", "Joy-Con (L)"},
-	}
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 2 {
-		t.Fatalf("loaded %d MACs, want 2", len(knownMACs))
-	}
-}
-
-func TestLoadKnownMACsEmptyFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	configDir := filepath.Join(tmpDir, ".config", "hapjcon")
-	os.MkdirAll(configDir, 0755)
-	p := filepath.Join(configDir, "known_devices")
-	os.WriteFile(p, []byte(""), 0644)
-
-	knownMACsMu.Lock()
-	knownMACs = nil
-	knownMACsMu.Unlock()
-
-	loadKnownMACs()
-
-	knownMACsMu.Lock()
-	defer knownMACsMu.Unlock()
-	if len(knownMACs) != 0 {
-		t.Errorf("empty file: loaded %d MACs, want 0", len(knownMACs))
-	}
-}
-
-func TestSaveKnownMACsFileContent(t *testing.T) {
-	tmpDir := t.TempDir()
-	origHome := os.Getenv("HOME")
-	os.Setenv("HOME", tmpDir)
-	defer os.Setenv("HOME", origHome)
-
-	knownMACsMu.Lock()
-	knownMACs = []struct{ mac, name string }{
-		{"AA:BB:CC:DD:EE:01", "Joy-Con (L)"},
-		{"AA:BB:CC:DD:EE:02", "Joy-Con (R)"},
-	}
-	saveKnownMACs()
-	knownMACsMu.Unlock()
-
-	data, err := os.ReadFile(filepath.Join(tmpDir, ".config", "hapjcon", "known_devices"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	content := string(data)
-	lines := strings.Split(strings.TrimSpace(content), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("file has %d lines, want 2: %q", len(lines), content)
-	}
-	if lines[0] != "AA:BB:CC:DD:EE:01 Joy-Con (L)" {
-		t.Errorf("line 0 = %q", lines[0])
-	}
-	if lines[1] != "AA:BB:CC:DD:EE:02 Joy-Con (R)" {
-		t.Errorf("line 1 = %q", lines[1])
 	}
 }
 
@@ -1215,7 +831,7 @@ func TestProductIDs(t *testing.T) {
 // --- 複合シナリオテスト ---
 
 func TestButtonAndStickInteraction(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	// Full 0x30 report: calibrate
 	data := make([]byte, 12)
@@ -1226,8 +842,8 @@ func TestButtonAndStickInteraction(t *testing.T) {
 	jc.CheckButtonEvent(data) // init prevButton
 
 	// Press button AND move stick simultaneously
-	data[3] = 0x01   // button press
-	data[6] = 0xBC   // stick moved
+	data[3] = 0x01 // button press
+	data[6] = 0xBC // stick moved
 	data[7] = 0x0A
 
 	btnEvt := jc.CheckButtonEvent(data)
@@ -1242,7 +858,7 @@ func TestButtonAndStickInteraction(t *testing.T) {
 }
 
 func TestRapidButtonPressRelease(t *testing.T) {
-	jc := &JoyCon{rumbleCh: make(chan []rumbleCmd, 2)}
+	jc := &JoyCon{}
 
 	data := []byte{0x30, 0, 0, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0}
 	jc.CheckButtonEvent(data) // init
@@ -1261,7 +877,421 @@ func TestRapidButtonPressRelease(t *testing.T) {
 }
 
 func TestStickThresholdConstant(t *testing.T) {
-	if stickThreshold != 0.3 {
-		t.Errorf("stickThreshold = %v, want 0.3", stickThreshold)
+	if stickReleaseThreshold >= stickEngageThreshold {
+		t.Errorf("release threshold %v must be below engage threshold %v", stickReleaseThreshold, stickEngageThreshold)
+	}
+}
+
+// ampOf はエンコード済み振動データから HF/LF の振幅インデックスを取り出す
+func ampOf(d [4]byte) (hf, lf int) {
+	return int(d[1] >> 1), int(d[3]-0x40)*2 + int(d[2]>>7)
+}
+
+func TestClickEnvelopes(t *testing.T) {
+	for name, seq := range map[string][][4]byte{"press": pressClick, "release": releaseClick} {
+		// 余韻のステップを足すとブーンと伸びるので、鳴らすのは1ステップ + 停止だけ
+		if len(seq) != 2 || seq[1] != rumbleNeutral {
+			t.Errorf("%s: want single step + neutral, got %v", name, seq)
+		}
+	}
+	// 離しは押し込みより軽い: 160Hz(LF)を含まない
+	if _, lf := ampOf(releaseClick[0]); lf != 0 {
+		t.Errorf("release should have no LF amplitude, got idx %d", lf)
+	}
+	if _, lf := ampOf(pressClick[0]); lf == 0 {
+		t.Error("press should have LF amplitude")
+	}
+}
+
+var t0 = time.Unix(1000, 0)
+
+func at(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+
+// 一打 → clickStep 後に停止。停止の期限はレポートを待たずに来る
+func TestNextRumbleClickTiming(t *testing.T) {
+	jc := &JoyCon{}
+	if _, ok := jc.nextRumble(at(0)); ok {
+		t.Fatal("idle controller should not send")
+	}
+	if _, ok := jc.nextDue(at(0)); ok {
+		t.Fatal("idle controller should have nothing due")
+	}
+	jc.ClickPress()
+	if got, ok := jc.nextRumble(at(0)); !ok || got != pressClick[0] {
+		t.Fatalf("press step = %v,%v", got, ok)
+	}
+	// 停止の期限は一打から clickStep 後 (レポートが途切れてもタイマーで送れる)
+	if due, ok := jc.nextDue(at(0)); !ok || due != clickStep {
+		t.Errorf("stop due = %v,%v want %v", due, ok, clickStep)
+	}
+	// 塊で届いた直後のレポートでは送らない
+	if _, ok := jc.nextRumble(at(1)); ok {
+		t.Error("write within minWriteInterval should be held")
+	}
+	if got, ok := jc.nextRumble(at(15)); !ok || got != rumbleNeutral {
+		t.Errorf("stop = %v,%v", got, ok)
+	}
+	if _, ok := jc.nextRumble(at(100)); ok {
+		t.Error("should be idle after sequence ends")
+	}
+}
+
+// 「押す→すぐ離す」は待たせずに送り、それ以上の連打はトークンが貯まるまで待たせる
+func TestPlayRumbleBurstThenThrottle(t *testing.T) {
+	jc := &JoyCon{}
+	jc.ClickPress()
+	jc.nextRumble(at(0)) // 一打
+	jc.ClickRelease()    // 再生中に来た離し
+	if got, _ := jc.nextRumble(at(15)); got != rumbleNeutral {
+		t.Fatalf("current click should finish with neutral, got %v", got)
+	}
+	// 離しは休まずにすぐ鳴る (最小間隔だけ空ける)
+	if got, ok := jc.nextRumble(at(27)); !ok || got != releaseClick[0] {
+		t.Fatalf("release should play right away, got %v,%v", got, ok)
+	}
+	jc.nextRumble(at(42)) // 停止: ここでトークンを使い切る
+	jc.ClickPress()
+	jc.ClickRelease() // 間に来たものは最新だけ残る
+	due, ok := jc.nextDue(at(42))
+	// 4書き込みで使い切り、42ms で 1.4 個補充 → 2個まで残り 0.6 個 = 18ms 待ち
+	// 待ち時間は切り上げるので、浮動小数の誤差で 18ms をわずかに超えることがある
+	if !ok || due < 18*time.Millisecond || due > 18*time.Millisecond+time.Microsecond {
+		t.Fatalf("3rd click should wait for tokens, due=%v,%v want ~18ms", due, ok)
+	}
+	if _, ok := jc.nextRumble(at(42).Add(due - time.Millisecond)); ok {
+		t.Error("should not play before tokens refill")
+	}
+	if got, ok := jc.nextRumble(at(42).Add(due)); !ok || got != releaseClick[0] {
+		t.Errorf("after refill = %v,%v want latest (release) step", got, ok)
+	}
+}
+
+// 書き込み頻度の上限: 毎ms操作が来ても平均は writeRefill に1回 (+貯めておけるぶん) まで
+func TestRumbleWriteRateBounded(t *testing.T) {
+	jc := &JoyCon{}
+	writes, span := 0, 1000
+	for ms := 0; ms < span; ms++ {
+		jc.ClickPress()
+		if _, ok := jc.nextRumble(at(ms)); ok {
+			writes++
+		}
+	}
+	max := int(time.Duration(span)*time.Millisecond/writeRefill) + writeBurst
+	if writes > max {
+		t.Errorf("writes = %d in %dms, want <= %d", writes, span, max)
+	}
+}
+
+// dekuNukem rumble_data_table.md の表の行と一致することを確認する
+func TestEncodeRumbleMatchesTable(t *testing.T) {
+	cases := []struct {
+		amp float64
+		ha  byte   // byte1 の振幅部分
+		la  uint16 // byte2 最上位bit と byte3
+	}{
+		{0.0, 0x00, 0x0040},
+		{0.007843, 0x02, 0x8040},
+		{0.133774, 0x26, 0x8049},
+		{0.256206, 0x4a, 0x8052},
+		{0.596307, 0x98, 0x0066},
+		{1.002867, 0xc8, 0x0072},
+	}
+	for _, c := range cases {
+		r := encodeRumble(320, 160, c.amp, c.amp)
+		if got := r[1] &^ 0x01; got != c.ha {
+			t.Errorf("amp %v: HA=%#02x, want %#02x", c.amp, got, c.ha)
+		}
+		if got := uint16(r[2]&0x80)<<8 | uint16(r[3]); got != c.la {
+			t.Errorf("amp %v: LA=%#04x, want %#04x", c.amp, got, c.la)
+		}
+	}
+}
+
+func TestEncodeRumbleMonotonic(t *testing.T) {
+	// 振幅を上げたら、エンコード後の強さも下がってはならない
+	prev := -1
+	for a := 0.0; a <= 1.0; a += 0.01 {
+		r := encodeRumble(320, 160, a, a)
+		hi := int(r[1] >> 1)
+		li := int(r[3]-0x40)*2 + int(r[2]>>7)
+		if hi != li {
+			t.Fatalf("amp %v: HF idx %d != LF idx %d", a, hi, li)
+		}
+		if hi < prev {
+			t.Fatalf("amp %v: idx %d < previous %d", a, hi, prev)
+		}
+		if hi > 100 {
+			t.Fatalf("amp %v: idx %d exceeds safe range", a, hi)
+		}
+		prev = hi
+	}
+}
+
+func TestActiveSet(t *testing.T) {
+	a := newActiveSet()
+	if !a.acquire(productIDR) {
+		t.Fatal("first acquire should succeed")
+	}
+	if a.acquire(productIDR) {
+		t.Error("second acquire of running controller should fail")
+	}
+	if !a.acquire(productIDL) {
+		t.Error("other controller type should be acquirable")
+	}
+	a.release(productIDR)
+	if !a.acquire(productIDR) {
+		t.Error("acquire after disconnect (release) should succeed")
+	}
+}
+
+// どれか1台の操作で、接続中の全台にクリックが予約される
+func TestHubPlaysAll(t *testing.T) {
+	h := newHub()
+	a, b, gone := &JoyCon{}, &JoyCon{}, &JoyCon{}
+	h.add(a)
+	h.add(b)
+	h.add(gone)
+	h.remove(gone) // 切断済み
+	h.play(pressClick)
+	for name, jc := range map[string]*JoyCon{"a": a, "b": b} {
+		if got, ok := jc.nextRumble(at(0)); !ok || got != pressClick[0] {
+			t.Errorf("%s: got %v,%v want press step", name, got, ok)
+		}
+	}
+	if _, ok := gone.nextRumble(at(0)); ok {
+		t.Error("removed controller should not be played")
+	}
+}
+
+// 再生予約で入力ループが起こされる (他台の操作でもレポートを待たずに送れる)
+func TestPlayRumbleWakesLoop(t *testing.T) {
+	jc := &JoyCon{wake: make(chan struct{}, 1)}
+	jc.ClickPress()
+	jc.ClickRelease() // 2回目は既に起こしてあるので詰まらない
+	select {
+	case <-jc.wake:
+	default:
+		t.Fatal("playRumble should signal wake")
+	}
+}
+
+// timer バイトで欠落と遅延を区別する
+func TestLinkStatsLostVsLate(t *testing.T) {
+	var s linkStats
+	rep := func(timer byte, ms int) { s.observe("x", []byte{0x30, timer}, at(ms)) }
+	rep(0, 0)
+	rep(3, 15)   // 正常
+	rep(6, 60)   // 遅延: timer は+3なのに45ms後に届いた
+	rep(15, 75)  // 欠落: timer +9 = 2レポート抜け
+	rep(254, 90) // 255 を跨ぐ: 15 -> 254 は byte 差で 239。ここでは欠落として数える
+	if s.reports != 5 || s.late != 1 {
+		t.Errorf("reports=%d late=%d, want 5, 1", s.reports, s.late)
+	}
+	if s.lost < 2 {
+		t.Errorf("lost=%d, want >= 2", s.lost)
+	}
+	if s.maxGap != 45*time.Millisecond {
+		t.Errorf("maxGap=%v", s.maxGap)
+	}
+}
+
+// TestReplayLog は診断ログの操作 (play) の時刻を送信スケジューラに再生し、メトリクスを出す。
+// 実機なしで送信方式の変更を比較するためのもの: HAPJCON_REPLAY=log go test -run TestReplayLog -v
+func TestReplayLog(t *testing.T) {
+	path := os.Getenv("HAPJCON_REPLAY")
+	if path == "" {
+		t.Skip("HAPJCON_REPLAY 未指定")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	type play struct {
+		at  time.Time
+		seq [][4]byte
+	}
+	var plays []play
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[1] != "play" {
+			continue
+		}
+		ts, err := time.Parse("15:04:05.000000", fields[0])
+		if err != nil {
+			continue
+		}
+		seq := pressClick
+		if fields[2] == "release" {
+			seq = releaseClick
+		}
+		// 時刻だけのパースは0年になり、ゼロ値 (1年) より前になってしまうので年をずらす
+		plays = append(plays, play{ts.AddDate(2000, 0, 0), seq})
+	}
+	if len(plays) == 0 {
+		t.Fatal("play が見つからない")
+	}
+
+	// 1ms 刻みで時間を進め、毎ms 送信機会を与える (タイマー駆動のループに相当)
+	jc := &JoyCon{}
+	var lat []float64
+	lost, writes, peak := 0, 0, 0
+	var pendingAt time.Time
+	secStart := plays[0].at
+	pi := 0
+	end := plays[len(plays)-1].at.Add(time.Second)
+	for now := plays[0].at; now.Before(end); now = now.Add(time.Millisecond) {
+		for pi < len(plays) && !plays[pi].at.After(now) {
+			if !pendingAt.IsZero() {
+				lost++
+			}
+			jc.playRumble(plays[pi].seq)
+			pendingAt = plays[pi].at
+			pi++
+		}
+		if now.Sub(secStart) >= time.Second {
+			peak = max(peak, writes)
+			writes, secStart = 0, now
+		}
+		if d, ok := jc.nextRumble(now); ok {
+			writes++
+			if d != rumbleNeutral && !pendingAt.IsZero() {
+				lat = append(lat, float64(now.Sub(pendingAt).Milliseconds()))
+				pendingAt = time.Time{}
+			}
+		}
+	}
+	slices.Sort(lat)
+	q := func(p float64) float64 { return lat[min(len(lat)-1, int(p*float64(len(lat))))] }
+	t.Logf("plays=%d latency p50=%.0fms p90=%.0fms p99=%.0fms max=%.0fms lost=%d (%.1f%%) peak writes/s=%d",
+		len(plays), q(.5), q(.9), q(.99), lat[len(lat)-1], lost, 100*float64(lost)/float64(len(plays)), peak)
+}
+
+// 入力レポートが途絶えたリンクには書き込まず、予約も捨てる
+func TestStalledLinkDropsRumble(t *testing.T) {
+	jc := &JoyCon{}
+	jc.stats.observe("x", []byte{0x30, 0}, at(0))
+	if jc.stalled(at(500)) {
+		t.Error("500ms silence should not be stalled yet")
+	}
+	if !jc.stalled(at(1500)) {
+		t.Fatal("1.5s silence should be stalled")
+	}
+	jc.ClickPress()
+	jc.dropRumble()
+	if _, ok := jc.nextDue(at(1500)); ok {
+		t.Error("pending rumble should be dropped")
+	}
+}
+
+// stickFrameXY は左スティックを中心 (2048,2048) から (dx,dy) 動かしたフレーム
+func stickFrameXY(dx, dy int) []byte {
+	x, y := 2048+dx, 2048+dy
+	f := make([]byte, 12)
+	f[0] = 0x30
+	f[6] = byte(x & 0xFF)
+	f[7] = byte(x>>8)&0x0F | byte(y&0x0F)<<4
+	f[8] = byte(y >> 4)
+	f[9], f[10], f[11] = 0x00, 0x08, 0x80
+	return f
+}
+
+func feed(jc *JoyCon, frame []byte, n int) []StickEvent {
+	var evs []StickEvent
+	for i := 0; i < n; i++ {
+		if e := jc.CheckStickEvent(frame); e != StickNone {
+			evs = append(evs, e)
+		}
+	}
+	return evs
+}
+
+// 離したスティックが戻し閾値の外で止まっても「戻した」になり、次の倒しでまた鳴る
+func TestStickRestsOffCenterThenReengages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	if evs := feed(jc, stickFrameXY(600, 0), 10); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Fatalf("flick = %v, want [engaged]", evs)
+	}
+	// バネで戻ったが 0.05 (約100カウント) ずれて止まる
+	evs := feed(jc, stickFrameXY(100, 0), stickRestFrames+stickCooldownFrames+5)
+	if len(evs) != 1 || evs[0] != StickReleased {
+		t.Fatalf("rest off-center = %v, want [released]", evs)
+	}
+	// 新しい中心から倒せばまた鳴る
+	if evs := feed(jc, stickFrameXY(600, 0), 10); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("re-tilt = %v, want [engaged]", evs)
+	}
+}
+
+// 少しだけ倒して保持しているのは「戻した」にしない
+func TestStickSlightHoldStaysEngaged(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	evs := feed(jc, stickFrameXY(140, 0), stickLongRestFrames-1)
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("slight hold = %v, want only [engaged]", evs)
+	}
+	// ただし中心付近で約2秒止まっていれば、離したとみなして次の倒しに備える
+	if evs := feed(jc, stickFrameXY(140, 0), 2); len(evs) != 1 || evs[0] != StickReleased {
+		t.Errorf("long rest = %v, want [released]", evs)
+	}
+}
+
+// ゆっくり倒しても、中心の追従に吸収されずに鳴る
+func TestStickSlowTiltStillEngages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	var evs []StickEvent
+	for dx := 0; dx <= 200; dx += 2 { // 1フレーム2カウントずつ (約1.5秒かけて倒す)
+		evs = append(evs, feed(jc, stickFrameXY(dx, 0), 1)...)
+	}
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("slow tilt = %v, want [engaged]", evs)
+	}
+}
+
+// #1: 少し倒して2秒保持 → (戻し判定で中心を取り直す) → 離して元の中心へ戻る: 押しクリックは鳴らない
+func TestStickHeldThenReleasedNoSpuriousPress(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(140, 0), stickLongRestFrames+1) // engaged → long rest で released
+	if evs := feed(jc, stickFrameXY(0, 0), 20); len(evs) != 0 {
+		t.Errorf("release to true center = %v, want no events", evs)
+	}
+	// 中心は元に戻っているので、また倒せば鳴る
+	if evs := feed(jc, stickFrameXY(300, 0), 5); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("re-tilt = %v, want [engaged]", evs)
+	}
+}
+
+// #2: 大きく倒して少し戻した位置で保持 → 離して元の中心へ: 押しクリックは鳴らない
+func TestStickEasedBackHoldThenReleased(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(1600, 0), 10)
+	feed(jc, stickFrameXY(200, 0), stickRestFrames+stickCooldownFrames+5)
+	// 途中のフレームを経由して戻る (バネの戻り)
+	evs := feed(jc, stickFrameXY(100, 0), 1)
+	evs = append(evs, feed(jc, stickFrameXY(0, 0), 20)...)
+	if len(evs) != 0 {
+		t.Errorf("release to true center = %v, want no events", evs)
+	}
+}
+
+// 取り直しが正しかった場合 (本当に離してずれた位置で止まった): 元の中心方向へ倒しても鳴る
+func TestStickProvisionalTiltTowardOldCenterStillEngages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(600, 0), 10)
+	feed(jc, stickFrameXY(100, 0), stickRestFrames+stickCooldownFrames+5) // 新しい中心 = 100
+	var evs []StickEvent
+	for _, x := range []int{60, 0, -100, -300, -600} { // 元の中心 (0) を通り越して倒す
+		evs = append(evs, feed(jc, stickFrameXY(x, 0), 1)...)
+	}
+	evs = append(evs, feed(jc, stickFrameXY(-600, 0), 5)...)
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("tilt through old center = %v, want [engaged]", evs)
 	}
 }
