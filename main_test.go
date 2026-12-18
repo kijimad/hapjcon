@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"testing"
+	"time"
 )
 
 func TestDecodeStick(t *testing.T) {
@@ -898,32 +899,76 @@ func TestClickEnvelopes(t *testing.T) {
 	}
 }
 
-// 1レポートにつき1ステップずつ出て、最後に停止で終わる
-func TestNextRumbleOneStepPerReport(t *testing.T) {
+var t0 = time.Unix(1000, 0)
+
+func at(ms int) time.Time { return t0.Add(time.Duration(ms) * time.Millisecond) }
+
+// 一打 → clickStep 後に停止。停止の期限はレポートを待たずに来る
+func TestNextRumbleClickTiming(t *testing.T) {
 	jc := &JoyCon{}
-	if _, ok := jc.nextRumble(); ok {
+	if _, ok := jc.nextRumble(at(0)); ok {
 		t.Fatal("idle controller should not send")
 	}
-	jc.ClickPress()
-	for i, want := range pressClick {
-		got, ok := jc.nextRumble()
-		if !ok || got != want {
-			t.Fatalf("step %d = %v,%v want %v", i, got, ok, want)
-		}
+	if _, ok := jc.nextDue(at(0)); ok {
+		t.Fatal("idle controller should have nothing due")
 	}
-	if _, ok := jc.nextRumble(); ok {
+	jc.ClickPress()
+	if got, ok := jc.nextRumble(at(0)); !ok || got != pressClick[0] {
+		t.Fatalf("press step = %v,%v", got, ok)
+	}
+	// 停止の期限は一打から clickStep 後 (レポートが途切れてもタイマーで送れる)
+	if due, ok := jc.nextDue(at(0)); !ok || due != clickStep {
+		t.Errorf("stop due = %v,%v want %v", due, ok, clickStep)
+	}
+	// 塊で届いた直後のレポートでは送らない
+	if _, ok := jc.nextRumble(at(1)); ok {
+		t.Error("write within minWriteInterval should be held")
+	}
+	if got, ok := jc.nextRumble(at(15)); !ok || got != rumbleNeutral {
+		t.Errorf("stop = %v,%v", got, ok)
+	}
+	if _, ok := jc.nextRumble(at(100)); ok {
 		t.Error("should be idle after sequence ends")
 	}
 }
 
-// 再生中に次のクリックが来たら待たせず上書きする (遅延を溜めない)
-func TestPlayRumblePreempts(t *testing.T) {
+// 再生中に来たクリックは、今のクリックを送り切って休んでから鳴らす
+// (BTに書き込みを詰め込みすぎると切断されるため)
+func TestPlayRumbleRestsBetweenClicks(t *testing.T) {
 	jc := &JoyCon{}
 	jc.ClickPress()
-	jc.nextRumble() // 押し込みの一打を送った直後
+	jc.nextRumble(at(0)) // 一打
 	jc.ClickRelease()
-	if got, _ := jc.nextRumble(); got != releaseClick[0] {
-		t.Errorf("next = %v, want release step immediately", got)
+	jc.ClickPress() // 間に来たものは最新だけ残る
+	if got, _ := jc.nextRumble(at(15)); got != rumbleNeutral {
+		t.Fatalf("current click should finish with neutral, got %v", got)
+	}
+	restEnd := 15 + int(rumbleRest/time.Millisecond)
+	if due, ok := jc.nextDue(at(15)); !ok || due != rumbleRest {
+		t.Errorf("next click due = %v,%v want %v", due, ok, rumbleRest)
+	}
+	if _, ok := jc.nextRumble(at(restEnd - 1)); ok {
+		t.Fatal("should rest")
+	}
+	if got, ok := jc.nextRumble(at(restEnd)); !ok || got != pressClick[0] {
+		t.Errorf("after rest = %v,%v want latest (press) step", got, ok)
+	}
+}
+
+// 書き込み頻度の上限: 毎ms操作が来ても1クリック(2書き込み)ごとに休みが入る
+func TestRumbleWriteRateBounded(t *testing.T) {
+	jc := &JoyCon{}
+	writes, span := 0, 1000
+	for ms := 0; ms < span; ms++ {
+		jc.ClickPress()
+		if _, ok := jc.nextRumble(at(ms)); ok {
+			writes++
+		}
+	}
+	cycle := minWriteInterval + rumbleRest // 停止はレポートがあれば最短 minWriteInterval で出る
+	max := int(time.Duration(span)*time.Millisecond/cycle)*len(pressClick) + len(pressClick)
+	if writes > max {
+		t.Errorf("writes = %d in %dms, want <= %d", writes, span, max)
 	}
 }
 
@@ -969,5 +1014,53 @@ func TestEncodeRumbleMonotonic(t *testing.T) {
 			t.Fatalf("amp %v: idx %d exceeds safe range", a, hi)
 		}
 		prev = hi
+	}
+}
+
+func TestActiveSet(t *testing.T) {
+	a := newActiveSet()
+	if !a.acquire(productIDR) {
+		t.Fatal("first acquire should succeed")
+	}
+	if a.acquire(productIDR) {
+		t.Error("second acquire of running controller should fail")
+	}
+	if !a.acquire(productIDL) {
+		t.Error("other controller type should be acquirable")
+	}
+	a.release(productIDR)
+	if !a.acquire(productIDR) {
+		t.Error("acquire after disconnect (release) should succeed")
+	}
+}
+
+// どれか1台の操作で、接続中の全台にクリックが予約される
+func TestHubPlaysAll(t *testing.T) {
+	h := newHub()
+	a, b, gone := &JoyCon{}, &JoyCon{}, &JoyCon{}
+	h.add(a)
+	h.add(b)
+	h.add(gone)
+	h.remove(gone) // 切断済み
+	h.play(pressClick)
+	for name, jc := range map[string]*JoyCon{"a": a, "b": b} {
+		if got, ok := jc.nextRumble(at(0)); !ok || got != pressClick[0] {
+			t.Errorf("%s: got %v,%v want press step", name, got, ok)
+		}
+	}
+	if _, ok := gone.nextRumble(at(0)); ok {
+		t.Error("removed controller should not be played")
+	}
+}
+
+// 再生予約で入力ループが起こされる (他台の操作でもレポートを待たずに送れる)
+func TestPlayRumbleWakesLoop(t *testing.T) {
+	jc := &JoyCon{wake: make(chan struct{}, 1)}
+	jc.ClickPress()
+	jc.ClickRelease() // 2回目は既に起こしてあるので詰まらない
+	select {
+	case <-jc.wake:
+	default:
+		t.Fatal("playRumble should signal wake")
 	}
 }

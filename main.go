@@ -1,10 +1,14 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +21,13 @@ const (
 	productIDR   = 0x2007 // Joy-Con (R)
 	productIDPro = 0x2009 // Pro Controller
 )
+
+// logf は -log 指定時だけ動く診断ログ。既定では何もしない。
+var logf = func(string, ...any) {}
+
+// 出力レポート長: ID 1バイト + 本体48バイト (Joy-Con の HID レポートディスクリプタの宣言どおり)。
+// 64バイトで送ると無駄な15バイトぶん BT の帯域を食う。
+const outputReportLen = 49
 
 var rumbleNeutral = [4]byte{0x00, 0x01, 0x40, 0x40}
 
@@ -42,7 +53,12 @@ type JoyCon struct {
 	stickCenterL  [2]float64
 	stickCenterR  [2]float64
 	calibrated    bool
-	rumbleSeq     [][4]byte // これから1入力レポートごとに1つずつ送る振動データ
+	rumbleMu      sync.Mutex // 他のコントローラの入力からも再生予約されるので保護する
+	rumbleSeq     [][4]byte  // 再生中のシーケンス。1入力レポートごとに1つずつ送る
+	rumbleNext    [][4]byte  // 再生中・休止中に来た次のシーケンス (最新の1つだけ残す)
+	lastWrite     time.Time
+	wake          chan struct{} // 再生予約を入力ループに知らせる (容量1)
+	restUntil     time.Time     // シーケンス終了後、この時刻まで次を鳴らさない
 }
 
 var controllerTypes = []struct {
@@ -69,7 +85,7 @@ func (jc *JoyCon) nextPacket() byte {
 }
 
 func (jc *JoyCon) sendSubcommand(subcmd byte, args ...byte) error {
-	buf := make([]byte, 64)
+	buf := make([]byte, outputReportLen)
 	buf[0] = 0x01
 	buf[1] = jc.nextPacket()
 	copy(buf[2:6], rumbleNeutral[:])
@@ -151,7 +167,7 @@ func encodeRumble(hfFreq, lfFreq, hfAmp, lfAmp float64) [4]byte {
 
 func (jc *JoyCon) SendRumble(hfFreq, lfFreq, hfAmp, lfAmp float64) error {
 	rumble := encodeRumble(hfFreq, lfFreq, hfAmp, lfAmp)
-	buf := make([]byte, 64)
+	buf := make([]byte, outputReportLen)
 	buf[0] = 0x10
 	buf[1] = jc.nextPacket()
 	copy(buf[2:6], rumble[:])
@@ -161,7 +177,7 @@ func (jc *JoyCon) SendRumble(hfFreq, lfFreq, hfAmp, lfAmp float64) error {
 }
 
 func (jc *JoyCon) sendRumbleRaw(data [4]byte) error {
-	buf := make([]byte, 64)
+	buf := make([]byte, outputReportLen)
 	buf[0] = 0x10
 	buf[1] = jc.nextPacket()
 	copy(buf[2:6], data[:])
@@ -170,21 +186,71 @@ func (jc *JoyCon) sendRumbleRaw(data [4]byte) error {
 	return err
 }
 
-// playRumble はシーケンスを再生予約する。再生中のものは待たせず上書きする。
+// 振動送信のタイミング。
+// 基本は入力レポート受信直後に送る (hid-nintendo.c: 受信直後が最も通りやすい)。
+// ただし BT はレポートが 30〜50ms 途切れることが頻繁にあり、レポート待ちだと
+// 停止が遅れて「長く続く振動」になる。そこで期限が来たらレポートを待たずに送る。
+const (
+	// 一打の長さ。この時間が経ったらレポートを待たずに停止を送る
+	clickStep = 15 * time.Millisecond
+	// 書き込み同士の最小間隔。レポートは塊で届くことがあり、その中で書き込みが連続しないようにする
+	minWriteInterval = 12 * time.Millisecond
+	// クリック後の休み。BTへの書き込みが詰まると Joy-Con が切断され、同じアダプタの
+	// ヘッドホンも途切れる。hid-nintendo は BT で出力間隔を 60ms 以上空けている
+	// (JC_SUBCMD_RATE_LIMITER_BT_MS)。一打→停止は連続で送り、その後ここで休んで平均頻度を抑える。
+	rumbleRest = 45 * time.Millisecond
+)
+
+// playRumble はシーケンスを再生予約する。空いていれば次の送信機会に即再生し、
+// 再生中・休止中なら終わってから鳴らす (間に来たものは最新の1つだけ残す)。
 func (jc *JoyCon) playRumble(seq [][4]byte) {
-	jc.rumbleSeq = seq
+	jc.rumbleMu.Lock()
+	defer jc.rumbleMu.Unlock()
+	jc.rumbleNext = seq
+	// 入力ループを起こす (既に起こしてあれば何もしない)
+	select {
+	case jc.wake <- struct{}{}:
+	default:
+	}
 }
 
-// nextRumble は今回の入力レポートで送るべき振動データを取り出す。
-// 入力ループから1レポートにつき1回だけ呼ぶので、送信は入力レポート周期に揃い、
-// 書き込み頻度もレポート周期を超えない。
-func (jc *JoyCon) nextRumble() ([4]byte, bool) {
-	if len(jc.rumbleSeq) == 0 {
+// nextRumble は時刻 now に送るべき振動データを取り出す。
+func (jc *JoyCon) nextRumble(now time.Time) ([4]byte, bool) {
+	jc.rumbleMu.Lock()
+	defer jc.rumbleMu.Unlock()
+	if now.Sub(jc.lastWrite) < minWriteInterval {
 		return [4]byte{}, false
+	}
+	if len(jc.rumbleSeq) == 0 {
+		if now.Before(jc.restUntil) || jc.rumbleNext == nil {
+			return [4]byte{}, false
+		}
+		jc.rumbleSeq, jc.rumbleNext = jc.rumbleNext, nil
 	}
 	d := jc.rumbleSeq[0]
 	jc.rumbleSeq = jc.rumbleSeq[1:]
+	jc.lastWrite = now
+	if len(jc.rumbleSeq) == 0 {
+		jc.restUntil = now.Add(rumbleRest)
+	}
 	return d, true
+}
+
+// nextDue は次の送信をレポートを待たずに行うべきまでの時間を返す。予定が無ければ false。
+func (jc *JoyCon) nextDue(now time.Time) (time.Duration, bool) {
+	jc.rumbleMu.Lock()
+	defer jc.rumbleMu.Unlock()
+	switch {
+	case len(jc.rumbleSeq) > 0:
+		return jc.lastWrite.Add(clickStep).Sub(now), true
+	case jc.rumbleNext != nil:
+		at := jc.lastWrite.Add(minWriteInterval)
+		if jc.restUntil.After(at) {
+			at = jc.restUntil
+		}
+		return at.Sub(now), true
+	}
+	return 0, false
 }
 
 // Magic Trackpad 風のクリック。
@@ -197,8 +263,8 @@ func (jc *JoyCon) nextRumble() ([4]byte, bool) {
 //	押し込み: 320Hz(輪郭) + 160Hz(胴鳴り) で「コトッ」と芯のある一打
 //	離し    : 320Hzだけで「カッ」と軽い一打
 var (
-	pressClick   = [][4]byte{encodeRumble(320, 160, 0.5, 0.4), rumbleNeutral}
-	releaseClick = [][4]byte{encodeRumble(320, 160, 0.25, 0.0), rumbleNeutral}
+	pressClick   = [][4]byte{encodeRumble(320, 160, 0.35, 0.28), rumbleNeutral}
+	releaseClick = [][4]byte{encodeRumble(320, 160, 0.18, 0.0), rumbleNeutral}
 )
 
 // ClickPress はボタン押下・スティックを倒したときのクリック。
@@ -211,9 +277,22 @@ func (jc *JoyCon) ClickRelease() {
 	jc.playRumble(releaseClick)
 }
 
-func (jc *JoyCon) ReadInput() ([]byte, error) {
+// 入力レポートを待つ最長時間
+const readTimeout = 50 * time.Millisecond
+
+// ReadInput は入力レポートを最長 timeout 待つ。タイムアウトは (nil, nil) で、エラー扱いしない。
+func (jc *JoyCon) ReadInput(timeout time.Duration) ([]byte, error) {
 	buf := make([]byte, 64)
-	n, err := jc.dev.ReadWithTimeout(buf, 50)
+	// timeout は time.Duration。素の 50 だと 50ns = 0ms の非ブロッキング読みになる。
+	n, err := jc.dev.ReadWithTimeout(buf, timeout)
+	if errors.Is(err, hid.ErrTimeout) {
+		return nil, nil
+	}
+	// Go ランタイムのシグナル (プリエンプション等) で poll が中断されただけなので、エラーにしない。
+	// エラー扱いにすると 50ms 寝てしまい、レポート欠落と停止の遅れを招いていた。
+	if err != nil && strings.Contains(err.Error(), "Interrupted system call") {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -257,6 +336,9 @@ func (jc *JoyCon) CheckButtonEvent(data []byte) ButtonEvent {
 		if newRelease != 0 {
 			released = true
 		}
+	}
+	if pressed || released {
+		logf("%s button % x -> % x", jc.name, jc.prevButton, buttons)
 	}
 	jc.prevButton = buttons
 
@@ -329,6 +411,7 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	if engaged == jc.stickEngaged {
 		return StickNone
 	}
+	logf("%s stick engaged=%v dist=%.3f", jc.name, engaged, dist)
 	jc.stickEngaged = engaged
 	jc.stickCooldown = stickCooldownFrames
 	if engaged {
@@ -353,7 +436,7 @@ func initController(jc *JoyCon) error {
 	// キャリブレーション
 	time.Sleep(100 * time.Millisecond)
 	for i := 0; i < 10; i++ {
-		data, err := jc.ReadInput()
+		data, err := jc.ReadInput(readTimeout)
 		if err == nil && data != nil {
 			jc.Calibrate(data)
 			break
@@ -363,54 +446,254 @@ func initController(jc *JoyCon) error {
 	return nil
 }
 
+// 読み込みエラーがこの回数続いたら切断とみなす (約50ms間隔なので約1秒)
+const maxReadErrors = 20
+
+// hub は接続中の全コントローラを持ち、どれかの操作で全台にクリックを配る。
+// 実際の送信は各コントローラ自身の入力ループが自分のレポート周期に合わせて行う。
+type hub struct {
+	mu  sync.Mutex
+	jcs map[*JoyCon]struct{}
+}
+
+func newHub() *hub { return &hub{jcs: map[*JoyCon]struct{}{}} }
+
+func (h *hub) add(jc *JoyCon) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.jcs[jc] = struct{}{}
+}
+
+func (h *hub) remove(jc *JoyCon) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.jcs, jc)
+}
+
+func (h *hub) play(seq [][4]byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	logf("play %s -> %d controllers", seqName(seq), len(h.jcs))
+	for jc := range h.jcs {
+		jc.playRumble(seq)
+	}
+}
+
+func seqName(seq [][4]byte) string {
+	switch {
+	case len(seq) > 0 && len(pressClick) > 0 && seq[0] == pressClick[0]:
+		return "press"
+	case len(seq) > 0 && len(releaseClick) > 0 && seq[0] == releaseClick[0]:
+		return "release"
+	}
+	return "other"
+}
+
+func stepName(d [4]byte) string {
+	switch d {
+	case pressClick[0]:
+		return "press"
+	case releaseClick[0]:
+		return "release"
+	case rumbleNeutral:
+		return "stop"
+	}
+	return fmt.Sprintf("% x", d)
+}
+
+// sendNextRumble は今回のレポートで送るべきものがあれば送る
+func (jc *JoyCon) sendNextRumble() {
+	d, ok := jc.nextRumble(time.Now())
+	if !ok {
+		return
+	}
+	err := jc.sendRumbleRaw(d)
+	logf("%s write %s err=%v", jc.name, stepName(d), err)
+}
+
 // runController は1台のJoy-Conのイベントループを実行する。
-// done が閉じられるまで動き続ける (切断検知・再接続はしない)。
-func runController(jc *JoyCon, done <-chan struct{}) {
+// 操作を検出したら h 経由で接続中の全台を鳴らす。
+// done が閉じられるか、読み込みエラーが続いて切断とみなすまで動き続ける。
+func runController(jc *JoyCon, h *hub, done <-chan struct{}) error {
+	// 読み込みは専用 goroutine に任せ、このループは「レポート到着・他台からの再生予約・送信期限」の
+	// どれでも即座に動けるようにする。読み込みで最大50ms止まっていると、他台の操作で予約された
+	// クリックが次のレポートまで (最大約60ms) 送られず、台ごとに鳴るタイミングがずれていた。
+	reports := make(chan readResult, 8)
+	stop := make(chan struct{})
+	exited := make(chan struct{})
+	go jc.readLoop(reports, stop, exited)
+	defer func() {
+		close(stop)
+		<-exited // 読み込み中に Close するとデバイスを解放済みで触ることになるので待つ
+	}()
+
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	readErrors := 0
+	var lastReport time.Time
 	for {
-		select {
-		case <-done:
-			return
-		default:
+		// 次の送信期限にタイマーを合わせる (Go 1.23+ の Reset は古い発火を捨てる)
+		var due <-chan time.Time
+		if d, ok := jc.nextDue(time.Now()); ok {
+			timer.Reset(max(d, 0))
+			due = timer.C
 		}
 
-		data, err := jc.ReadInput()
-		if err != nil {
-			time.Sleep(50 * time.Millisecond)
-			continue
-		}
-		if data == nil {
-			// レポートが途切れても停止データは送り切る
-			if d, ok := jc.nextRumble(); ok {
-				jc.sendRumbleRaw(d)
+		select {
+		case <-done:
+			return nil
+		case <-jc.wake:
+			// 他台 (または自分) の操作で再生予約された: 送れるなら今すぐ送る
+			jc.sendNextRumble()
+		case <-due:
+			// 期限が来た送信 (停止など) はレポートを待たずに送る
+			jc.sendNextRumble()
+		case r := <-reports:
+			if r.err != nil {
+				logf("%s read error: %v", jc.name, r.err)
+				readErrors++
+				if readErrors >= maxReadErrors {
+					return r.err
+				}
+				continue
 			}
-			continue
-		}
-		// 未キャリブレーションなら最初の有効データでキャリブレーション
-		if !jc.calibrated && len(data) >= 12 && data[0] == 0x30 {
-			jc.Calibrate(data)
-		}
-		// 押す/倒す は重めの一打、離す/戻す は軽い一打
-		switch jc.CheckButtonEvent(data) {
-		case ButtonPressed:
-			jc.ClickPress()
-		case ButtonReleased:
-			jc.ClickRelease()
-		}
-		switch jc.CheckStickEvent(data) {
-		case StickEngaged:
-			jc.ClickPress()
-		case StickReleased:
-			jc.ClickRelease()
-		}
-		// 入力レポートを受け取った直後は送信が最も通りやすい (hid-nintendo.c のコメント)。
-		// 検出したその場で送るので、押下からの遅れもほぼ無い。
-		if d, ok := jc.nextRumble(); ok {
-			jc.sendRumbleRaw(d)
+			readErrors = 0
+			if gap := time.Since(lastReport); gap > 30*time.Millisecond && !lastReport.IsZero() {
+				logf("%s report gap %v", jc.name, gap.Round(time.Millisecond))
+			}
+			lastReport = time.Now()
+			jc.handleReport(r.data, h)
+			// 入力レポートを受け取った直後は送信が最も通りやすい (hid-nintendo.c のコメント)
+			jc.sendNextRumble()
 		}
 	}
 }
 
+type readResult struct {
+	data []byte
+	err  error
+}
+
+// readLoop は入力レポートを読み続けて out に流す。stop で終了し、終了時に exited を閉じる。
+func (jc *JoyCon) readLoop(out chan<- readResult, stop <-chan struct{}, exited chan<- struct{}) {
+	defer close(exited)
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		data, err := jc.ReadInput(readTimeout)
+		if data == nil && err == nil {
+			continue // タイムアウト
+		}
+		select {
+		case out <- readResult{data, err}:
+		case <-stop:
+			return
+		}
+		if err != nil {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+// handleReport は入力レポートから操作を検出し、全台にクリックを配る
+func (jc *JoyCon) handleReport(data []byte, h *hub) {
+	// 未キャリブレーションなら最初の有効データでキャリブレーション
+	if !jc.calibrated && len(data) >= 12 && data[0] == 0x30 {
+		jc.Calibrate(data)
+	}
+	// 押す/倒す は重めの一打、離す/戻す は軽い一打
+	switch jc.CheckButtonEvent(data) {
+	case ButtonPressed:
+		h.play(pressClick)
+	case ButtonReleased:
+		h.play(releaseClick)
+	}
+	switch jc.CheckStickEvent(data) {
+	case StickEngaged:
+		h.play(pressClick)
+	case StickReleased:
+		h.play(releaseClick)
+	}
+}
+
+// 未接続のコントローラを探しに行く間隔
+const scanInterval = time.Second
+
+var errNotFound = errors.New("not found")
+
+// isPresent は指定PIDのデバイスが列挙されるか (開かずに) 調べる
+func isPresent(pid uint16) bool {
+	found := false
+	hid.Enumerate(vendorID, pid, func(*hid.DeviceInfo) error {
+		found = true
+		return nil
+	})
+	return found
+}
+
+// openController は指定PIDのコントローラを開いて初期化する。見つからなければ errNotFound。
+func openController(pid uint16, name string) (*JoyCon, error) {
+	dev := tryOpen(pid)
+	if dev == nil {
+		return nil, errNotFound
+	}
+	jc := &JoyCon{dev: dev, name: name, wake: make(chan struct{}, 1)}
+	if err := initController(jc); err != nil {
+		jc.Close()
+		return nil, err
+	}
+	cal := "スキップ"
+	if jc.calibrated {
+		cal = "OK"
+	}
+	fmt.Printf("接続: %s (キャリブレーション: %s)\n", name, cal)
+	logf("connect %s calibrated=%v", name, jc.calibrated)
+	jc.ClickPress()
+	return jc, nil
+}
+
+// activeSet は動作中のコントローラ(PID)を記録し、同じ種類を二重に開かないようにする
+type activeSet struct {
+	mu   sync.Mutex
+	pids map[uint16]bool
+}
+
+func newActiveSet() *activeSet { return &activeSet{pids: map[uint16]bool{}} }
+
+// acquire は未使用なら確保して true を返す
+func (a *activeSet) acquire(pid uint16) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pids[pid] {
+		return false
+	}
+	a.pids[pid] = true
+	return true
+}
+
+func (a *activeSet) release(pid uint16) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.pids, pid)
+}
+
 func main() {
+	logPath := flag.String("log", "", "診断ログの出力先ファイル (操作検出・振動送信・レポート欠落を記録)")
+	flag.Parse()
+	if *logPath != "" {
+		f, err := os.Create(*logPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ログファイルを開けません: %v\n", err)
+			os.Exit(1)
+		}
+		defer f.Close()
+		l := log.New(f, "", log.Ltime|log.Lmicroseconds)
+		logf = func(format string, args ...any) { l.Printf(format, args...) }
+		fmt.Printf("診断ログ: %s\n", *logPath)
+	}
 	fmt.Println("Joy-Con Haptic Click Feedback")
 	fmt.Println("========================================")
 
@@ -424,47 +707,60 @@ func main() {
 	signal.Notify(sig, os.Interrupt)
 	done := make(chan struct{})
 
-	// 起動時に一度だけ、接続済みのJoy-Conを開く (再接続・再スキャンはしない)
+	// 後から接続されたJoy-Conも拾えるよう、未接続の種類だけ定期的に開きに行く
 	var wg sync.WaitGroup
-	connected := 0
-	for _, ct := range controllerTypes {
-		dev := tryOpen(ct.pid)
-		if dev == nil {
-			continue
+	active := newActiveSet()
+	h := newHub()
+	// 接続直後はカーネル(hid_nintendo)も初期化の送信をしている。そこへ重ねて送ると
+	// 送信過多でBTが切れうるので、新しく現れたものは次のスキャンまで待ってから開く。
+	seen := map[uint16]bool{}
+	scan := func(settled bool) {
+		for _, ct := range controllerTypes {
+			present := isPresent(ct.pid)
+			if !present || (!settled && !seen[ct.pid]) {
+				seen[ct.pid] = present
+				continue
+			}
+			if !active.acquire(ct.pid) {
+				continue // 既に動作中
+			}
+			jc, err := openController(ct.pid, ct.name)
+			if err != nil {
+				if err != errNotFound {
+					fmt.Printf("%s: %v\n", ct.name, err)
+				}
+				active.release(ct.pid)
+				continue
+			}
+			wg.Add(1)
+			go func(jc *JoyCon, pid uint16) {
+				defer wg.Done()
+				defer active.release(pid)
+				h.add(jc)
+				defer h.remove(jc)
+				err := runController(jc, h, done)
+				jc.Close()
+				if err != nil {
+					fmt.Printf("切断: %s (%v)\n", jc.name, err)
+				}
+				logf("disconnect %s err=%v", jc.name, err)
+			}(jc, ct.pid)
 		}
-
-		jc := &JoyCon{dev: dev, name: ct.name}
-		if err := initController(jc); err != nil {
-			fmt.Printf("%s: %v\n", ct.name, err)
-			jc.Close()
-			continue
-		}
-
-		cal := "スキップ"
-		if jc.calibrated {
-			cal = "OK"
-		}
-		fmt.Printf("接続: %s (キャリブレーション: %s)\n", ct.name, cal)
-
-		jc.ClickPress()
-
-		wg.Add(1)
-		go func(jc *JoyCon) {
-			defer wg.Done()
-			runController(jc, done)
-			jc.Close()
-		}(jc)
-		connected++
 	}
 
-	if connected == 0 {
-		fmt.Println("Joy-Conが見つかりません。先に接続してから起動してください。")
-		return
+	scan(true) // 起動時に既に繋がっているものは落ち着いているので即開く
+	fmt.Println("動作中... Joy-Conは後から接続しても認識します (Ctrl+C で終了)")
+	ticker := time.NewTicker(scanInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sig:
+			fmt.Println("\n終了")
+			close(done)
+			wg.Wait()
+			return
+		case <-ticker.C:
+			scan(false)
+		}
 	}
-
-	fmt.Println("動作中... (Ctrl+C で終了)")
-	<-sig
-	fmt.Println("\n終了")
-	close(done)
-	wg.Wait()
 }
