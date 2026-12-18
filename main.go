@@ -56,6 +56,10 @@ const (
 	// 小さく倒して離した場合は最大距離が小さく上の比で判定できない。
 	// 中心付近でこれだけ (約2秒) 止まっていれば、比に関係なく「戻した」とみなす。
 	stickLongRestFrames = 130
+	// 静止で中心を取り直した直後は、本当は保持していただけ (後で離して元の中心へ戻る) かもしれない。
+	// その疑いがある間、元の中心へ向かう動きは最大この入力フレーム数だけ判定を待ち、
+	// 元の中心に戻りきったら中心を元に戻して何も鳴らさない (離したのに押しクリックが鳴るのを防ぐ)。
+	stickHomeWaitFrames = 3
 )
 
 type JoyCon struct {
@@ -70,15 +74,19 @@ type JoyCon struct {
 	stickAnchor   [4]float64 // 静止判定の起点 (左右スティック位置)
 	stickStill    int        // 動いていないフレーム数
 	stickPeak     float64    // 倒してからの最大距離
-	calibrated    bool
-	rumbleMu      sync.Mutex // 他のコントローラの入力からも再生予約されるので保護する
-	rumbleSeq     [][4]byte  // 再生中のシーケンス。1入力レポートごとに1つずつ送る
-	rumbleNext    [][4]byte  // 再生中・休止中に来た次のシーケンス (最新の1つだけ残す)
-	lastWrite     time.Time
-	wake          chan struct{} // 再生予約を入力ループに知らせる (容量1)
-	stats         linkStats     // 診断ログ用の1秒ごとの集計 (入力ループ専用)
-	tokens        float64       // 書き込みに使えるトークン (writeBurst まで)
-	tokensAt      time.Time     // tokens を最後に補充した時刻
+	// 静止で取り直す前の中心。stickProvisional の間だけ有効
+	stickOldCenterL, stickOldCenterR [2]float64
+	stickProvisional                 bool
+	stickHomeWait                    int
+	calibrated                       bool
+	rumbleMu                         sync.Mutex // 他のコントローラの入力からも再生予約されるので保護する
+	rumbleSeq                        [][4]byte  // 再生中のシーケンス。1入力レポートごとに1つずつ送る
+	rumbleNext                       [][4]byte  // 再生中・休止中に来た次のシーケンス (最新の1つだけ残す)
+	lastWrite                        time.Time
+	wake                             chan struct{} // 再生予約を入力ループに知らせる (容量1)
+	stats                            linkStats     // 診断ログ用の1秒ごとの集計 (入力ループ専用)
+	tokens                           float64       // 書き込みに使えるトークン (writeBurst まで)
+	tokensAt                         time.Time     // tokens を最後に補充した時刻
 }
 
 var controllerTypes = []struct {
@@ -185,17 +193,6 @@ func encodeRumble(hfFreq, lfFreq, hfAmp, lfAmp float64) [4]byte {
 	return [4]byte{b0, b1, b2, b3}
 }
 
-func (jc *JoyCon) SendRumble(hfFreq, lfFreq, hfAmp, lfAmp float64) error {
-	rumble := encodeRumble(hfFreq, lfFreq, hfAmp, lfAmp)
-	buf := make([]byte, outputReportLen)
-	buf[0] = 0x10
-	buf[1] = jc.nextPacket()
-	copy(buf[2:6], rumble[:])
-	copy(buf[6:10], rumble[:])
-	_, err := jc.dev.Write(buf)
-	return err
-}
-
 func (jc *JoyCon) sendRumbleRaw(data [4]byte) error {
 	buf := make([]byte, outputReportLen)
 	buf[0] = 0x10
@@ -259,14 +256,18 @@ func (jc *JoyCon) nextRumble(now time.Time) ([4]byte, bool) {
 	return d, true
 }
 
-// refill は経過時間ぶんトークンを補充する (ゼロ値の JoyCon は満タンから始まる)
-func (jc *JoyCon) refill(now time.Time) {
+// tokensAt は時刻 now 時点のトークン数を返す (状態は変えない)。ゼロ値の JoyCon は満タン。
+// refill と nextDue で計算を共有し、タイマーの予測と実際の判定がずれないようにする。
+func (jc *JoyCon) tokensAtTime(now time.Time) float64 {
 	if jc.tokensAt.IsZero() {
-		jc.tokens, jc.tokensAt = writeBurst, now
-		return
+		return writeBurst
 	}
-	jc.tokens = min(writeBurst, jc.tokens+float64(now.Sub(jc.tokensAt))/float64(writeRefill))
-	jc.tokensAt = now
+	return min(writeBurst, jc.tokens+float64(now.Sub(jc.tokensAt))/float64(writeRefill))
+}
+
+// refill は経過時間ぶんトークンを補充する
+func (jc *JoyCon) refill(now time.Time) {
+	jc.tokens, jc.tokensAt = jc.tokensAtTime(now), now
 }
 
 // dropRumble は予約中の振動を捨てる (届かない相手に溜めないため)
@@ -288,12 +289,9 @@ func (jc *JoyCon) nextDue(now time.Time) (time.Duration, bool) {
 		return jc.lastWrite.Add(clickStep).Sub(now), true
 	case jc.rumbleNext != nil:
 		at := jc.lastWrite.Add(minWriteInterval)
-		if !jc.tokensAt.IsZero() {
-			// トークンが足りるまで待つ
-			short := float64(len(jc.rumbleNext)) - min(writeBurst, jc.tokens+float64(now.Sub(jc.tokensAt))/float64(writeRefill))
-			if short > 0 {
-				at = latest(at, now.Add(time.Duration(short*float64(writeRefill))))
-			}
+		// トークンが足りるまで待つ。切り捨てるとわずかに早く起きて空回りするので切り上げる
+		if short := float64(len(jc.rumbleNext)) - jc.tokensAtTime(now); short > 0 {
+			at = latest(at, now.Add(time.Duration(math.Ceil(short*float64(writeRefill)))))
 		}
 		return at.Sub(now), true
 	}
@@ -486,6 +484,8 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	if jc.stickEngaged && rested && dist > stickReleaseThreshold && sprang {
 		// 戻し閾値の外で止まった: バネで戻ってきたので「戻した」とし、そこを新しい中心にする
 		logf("%s stick recenter dist=%.3f peak=%.3f", jc.name, dist, jc.stickPeak)
+		jc.stickOldCenterL, jc.stickOldCenterR = jc.stickCenterL, jc.stickCenterR
+		jc.stickProvisional, jc.stickHomeWait = true, 0
 		recenter()
 		jc.stickEngaged = false
 		jc.stickCooldown = stickCooldownFrames
@@ -494,6 +494,22 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	if !jc.stickEngaged && rested && dist > 0 && dist < stickReleaseThreshold {
 		// 倒していない間の中心付近のずれを追従する。戻し閾値より外は「倒しかけ」かもしれないので追わない
 		recenter()
+	}
+
+	if jc.stickProvisional && !jc.stickEngaged {
+		distOld := math.Max(distOf(lx, ly, jc.stickOldCenterL), distOf(rx, ry, jc.stickOldCenterR))
+		switch {
+		case distOld <= stickReleaseThreshold:
+			// 元の中心に戻りきった: 取り直しは保持中の誤判定だった。中心を戻し、何も鳴らさない
+			logf("%s stick restore center (was held, now released)", jc.name)
+			jc.stickCenterL, jc.stickCenterR = jc.stickOldCenterL, jc.stickOldCenterR
+			jc.stickProvisional = false
+			return StickNone
+		case dist > stickEngageThreshold && distOld <= dist && jc.stickHomeWait < stickHomeWaitFrames:
+			// 元の中心へ向かっている途中かもしれないので、倒し判定を少しだけ待つ
+			jc.stickHomeWait++
+			return StickNone
+		}
 	}
 
 	threshold := stickEngageThreshold
@@ -509,6 +525,7 @@ func (jc *JoyCon) CheckStickEvent(data []byte) StickEvent {
 	jc.stickCooldown = stickCooldownFrames
 	if engaged {
 		jc.stickPeak = dist
+		jc.stickProvisional = false // 新しい中心から実際に倒した: 取り直しは正しかった
 		return StickEngaged
 	}
 	return StickReleased
@@ -574,13 +591,10 @@ func (h *hub) play(seq [][4]byte) {
 }
 
 func seqName(seq [][4]byte) string {
-	switch {
-	case len(seq) > 0 && len(pressClick) > 0 && seq[0] == pressClick[0]:
-		return "press"
-	case len(seq) > 0 && len(releaseClick) > 0 && seq[0] == releaseClick[0]:
-		return "release"
+	if len(seq) == 0 {
+		return "empty"
 	}
-	return "other"
+	return stepName(seq[0])
 }
 
 func stepName(d [4]byte) string {

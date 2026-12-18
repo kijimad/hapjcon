@@ -954,8 +954,9 @@ func TestPlayRumbleBurstThenThrottle(t *testing.T) {
 	jc.ClickRelease() // 間に来たものは最新だけ残る
 	due, ok := jc.nextDue(at(42))
 	// 4書き込みで使い切り、42ms で 1.4 個補充 → 2個まで残り 0.6 個 = 18ms 待ち
-	if !ok || due != 18*time.Millisecond {
-		t.Fatalf("3rd click should wait for tokens, due=%v,%v want 18ms", due, ok)
+	// 待ち時間は切り上げるので、浮動小数の誤差で 18ms をわずかに超えることがある
+	if !ok || due < 18*time.Millisecond || due > 18*time.Millisecond+time.Microsecond {
+		t.Fatalf("3rd click should wait for tokens, due=%v,%v want ~18ms", due, ok)
 	}
 	if _, ok := jc.nextRumble(at(42).Add(due - time.Millisecond)); ok {
 		t.Error("should not play before tokens refill")
@@ -1248,5 +1249,49 @@ func TestStickSlowTiltStillEngages(t *testing.T) {
 	}
 	if len(evs) != 1 || evs[0] != StickEngaged {
 		t.Errorf("slow tilt = %v, want [engaged]", evs)
+	}
+}
+
+// #1: 少し倒して2秒保持 → (戻し判定で中心を取り直す) → 離して元の中心へ戻る: 押しクリックは鳴らない
+func TestStickHeldThenReleasedNoSpuriousPress(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(140, 0), stickLongRestFrames+1) // engaged → long rest で released
+	if evs := feed(jc, stickFrameXY(0, 0), 20); len(evs) != 0 {
+		t.Errorf("release to true center = %v, want no events", evs)
+	}
+	// 中心は元に戻っているので、また倒せば鳴る
+	if evs := feed(jc, stickFrameXY(300, 0), 5); len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("re-tilt = %v, want [engaged]", evs)
+	}
+}
+
+// #2: 大きく倒して少し戻した位置で保持 → 離して元の中心へ: 押しクリックは鳴らない
+func TestStickEasedBackHoldThenReleased(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(1600, 0), 10)
+	feed(jc, stickFrameXY(200, 0), stickRestFrames+stickCooldownFrames+5)
+	// 途中のフレームを経由して戻る (バネの戻り)
+	evs := feed(jc, stickFrameXY(100, 0), 1)
+	evs = append(evs, feed(jc, stickFrameXY(0, 0), 20)...)
+	if len(evs) != 0 {
+		t.Errorf("release to true center = %v, want no events", evs)
+	}
+}
+
+// 取り直しが正しかった場合 (本当に離してずれた位置で止まった): 元の中心方向へ倒しても鳴る
+func TestStickProvisionalTiltTowardOldCenterStillEngages(t *testing.T) {
+	jc := &JoyCon{}
+	jc.Calibrate(stickFrameXY(0, 0))
+	feed(jc, stickFrameXY(600, 0), 10)
+	feed(jc, stickFrameXY(100, 0), stickRestFrames+stickCooldownFrames+5) // 新しい中心 = 100
+	var evs []StickEvent
+	for _, x := range []int{60, 0, -100, -300, -600} { // 元の中心 (0) を通り越して倒す
+		evs = append(evs, feed(jc, stickFrameXY(x, 0), 1)...)
+	}
+	evs = append(evs, feed(jc, stickFrameXY(-600, 0), 5)...)
+	if len(evs) != 1 || evs[0] != StickEngaged {
+		t.Errorf("tilt through old center = %v, want [engaged]", evs)
 	}
 }
